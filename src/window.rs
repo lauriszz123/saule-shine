@@ -174,8 +174,9 @@ pub(crate) fn close_held() -> bool {
 /// request to close it (the window manager's close button) then arrives
 /// as a `closeRequested` event with the window still open, and the
 /// program closes it with `Window.close()` when it is ready: after asking
-/// about what was not saved. Under a window manager of Shine's own; a
-/// window on another desktop closes as that desktop has it.
+/// about what was not saved. Under a window manager of Shine's own and on
+/// an X11 desktop; a window on Windows or macOS still closes as that
+/// desktop has it.
 #[saule_export(class = "Window", name = "holdClose")]
 fn window_hold_close(on: bool) {
     CLOSE_HELD.store(on, std::sync::atomic::Ordering::Relaxed);

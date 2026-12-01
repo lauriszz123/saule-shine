@@ -105,3 +105,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# minifb 0.28.0 with a small patch (`vendor/minifb`, marked "Shine patch"):
+# on X11 it records every mouse button change, so a click whose press and
+# release land in one `update` is not lost, and it can hold the window open
+# when its close button is pressed (`Window.holdClose`). Drop this when
+# minifb offers both upstream.
+[patch.crates-io]
+minifb = { path = "vendor/minifb" }

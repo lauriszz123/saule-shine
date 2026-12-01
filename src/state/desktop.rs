@@ -36,6 +36,14 @@ pub(crate) struct Desktop {
     /// Where the window should go, until it has been shown: see
     /// [`Desktop::place`].
     pending_position: Option<(i64, i64)>,
+    /// The buttons as the loop sees them, fed every change minifb saw
+    /// (`take_mouse_button_changes`), so a click whose press and release
+    /// land in one pump is a press at one look and a release at the next
+    /// instead of nothing.
+    buttons: super::input::Buttons,
+    /// Close requests while the program holds closing (`Window.holdClose`),
+    /// not yet handed to the loop.
+    close_asked: u32,
 }
 
 impl Desktop {
@@ -120,6 +128,8 @@ impl Desktop {
             shm,
             window,
             wheel: (0.0, 0.0),
+            buttons: super::input::Buttons::default(),
+            close_asked: 0,
             pending_position,
         };
         desktop.start_gpu();
@@ -138,6 +148,28 @@ impl Desktop {
         if let Some((x, y)) = self.pending_position.take() {
             self.window.set_position(x as isize, y as isize);
         }
+    }
+
+    /// Before minifb pumps: the loop has looked at the buttons, and closing
+    /// is held or not as the program now says.
+    fn before_update(&mut self) {
+        self.buttons.next();
+        self.window.set_close_held(crate::window::close_held());
+    }
+
+    /// After minifb pumped: everything it saw happen to the buttons, and
+    /// any close request it held back.
+    fn read_input(&mut self) {
+        for (button, down) in self.window.take_mouse_button_changes() {
+            let slot = match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+            };
+            self.buttons.set(slot, down);
+        }
+        self.close_asked += self.window.take_close_requests();
+        self.read_wheel();
     }
 
     fn read_wheel(&mut self) {
@@ -238,20 +270,30 @@ impl Backend for Desktop {
     }
 
     fn pump(&mut self) {
+        self.before_update();
         self.window.update();
-        self.read_wheel();
+        self.read_input();
         self.place();
     }
 
     fn present(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
+        self.before_update();
         if !self.present_gpu(buf, w, h) && !self.present_shared(buf, w, h) {
             self.window
                 .update_with_buffer(buf, w, h)
                 .map_err(|e| format!("Graphics.present: {e}"))?;
         }
-        self.read_wheel();
+        self.read_input();
         self.place();
         Ok(())
+    }
+
+    fn take_close_asked(&mut self) -> bool {
+        if self.close_asked == 0 {
+            return false;
+        }
+        self.close_asked -= 1;
+        true
     }
 
     fn gpu_device(&self) -> Option<std::rc::Rc<crate::gpu::Device>> {
@@ -270,8 +312,9 @@ impl Backend for Desktop {
             self.gpu = None;
             return Ok(false);
         }
+        self.before_update();
         self.window.update();
-        self.read_wheel();
+        self.read_input();
         self.place();
         Ok(true)
     }
@@ -297,11 +340,7 @@ impl Backend for Desktop {
     }
 
     fn mouse_buttons(&self) -> [bool; 3] {
-        [
-            self.window.get_mouse_down(MouseButton::Left),
-            self.window.get_mouse_down(MouseButton::Right),
-            self.window.get_mouse_down(MouseButton::Middle),
-        ]
+        self.buttons.shown()
     }
 
     fn wheel(&self) -> (f64, f64) {
