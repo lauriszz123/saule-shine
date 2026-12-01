@@ -175,7 +175,7 @@ impl Engine {
     /// longest, where the backend can tell when it has. Where it cannot,
     /// or there is a frame to show after all, this is `present`.
     pub fn rest(&mut self, timeout: Duration) -> Result<(), String> {
-        let stale = self.last_blit.elapsed() >= FORCE_BLIT_EVERY;
+        let stale = !self.backend.keeps_frame() && self.last_blit.elapsed() >= FORCE_BLIT_EVERY;
         if self.r.screen_dirty || stale || self.backend.wants_present() {
             return self.present();
         }
@@ -185,6 +185,7 @@ impl Engine {
         }
         self.follow_gpu();
         crate::timer::mark_frame();
+        crate::audio::let_go_when_quiet();
         self.mouse
             .observe(self.backend.mouse_buttons(), self.backend.wheel());
         crate::trace::frame(Duration::ZERO, started.elapsed());
@@ -205,7 +206,7 @@ impl Engine {
         //
         // An unchanged frame still pumps the event queue, which is the other
         // half of what presenting is for.
-        let stale = self.last_blit.elapsed() >= FORCE_BLIT_EVERY;
+        let stale = !self.backend.keeps_frame() && self.last_blit.elapsed() >= FORCE_BLIT_EVERY;
         let started = Instant::now();
 
         if self.r.screen_dirty || stale || self.backend.wants_present() {
@@ -228,6 +229,7 @@ impl Engine {
         self.follow_gpu();
 
         crate::timer::mark_frame();
+        crate::audio::let_go_when_quiet();
 
         // Presenting pumps the OS queue a second time, and minifb clears its
         // scroll delta at the start of every pump. Sampling here is what stops

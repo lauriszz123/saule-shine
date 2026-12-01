@@ -293,10 +293,40 @@ pub(crate) fn parse_key(s: &str) -> Option<Key> {
 const KEY_SLOTS: usize = Key::Count as usize;
 
 /// Seconds a key must be held before key repeat starts, and the interval
-/// between repeats after that. These match the backend's (and most desktops')
-/// defaults.
+/// between repeats after that, until a program says otherwise
+/// (`Keyboard.setKeyRepeatTiming`). These match the backend's (and most
+/// desktops') defaults.
 const REPEAT_DELAY: f32 = 0.25;
 const REPEAT_RATE: f32 = 0.05;
+
+thread_local! {
+    /// The repeat delay and interval in use, and how many times they have
+    /// been set: what a backend that times repeats elsewhere (the kernel's,
+    /// on the console) compares with what it last passed on.
+    static REPEAT_TIMING: std::cell::Cell<(f32, f32, u64)> =
+        const { std::cell::Cell::new((REPEAT_DELAY, REPEAT_RATE, 0)) };
+}
+
+/// The key repeat delay and interval in use, in seconds, and how many
+/// times they have been set.
+pub(crate) fn repeat_timing() -> (f32, f32, u64) {
+    REPEAT_TIMING.with(|timing| timing.get())
+}
+
+/// Use `delay` and `interval` (seconds) for key repeat from now on, each
+/// kept to what a keyboard can sensibly do.
+pub(crate) fn set_repeat_timing(delay: f64, interval: f64) {
+    let delay = if delay.is_finite() { delay.clamp(0.1, 2.0) } else { f64::from(REPEAT_DELAY) };
+    let interval = if interval.is_finite() {
+        interval.clamp(0.01, 0.5)
+    } else {
+        f64::from(REPEAT_RATE)
+    };
+    REPEAT_TIMING.with(|timing| {
+        let (_, _, set) = timing.get();
+        timing.set((delay as f32, interval as f32, set + 1));
+    });
+}
 
 /// Which keys went down or came up between the last two frames.
 ///
@@ -407,14 +437,15 @@ impl KeyState {
 /// Whether the repeat timer for a key held from `before` to `after` seconds
 /// crossed a repeat boundary this frame.
 fn repeat_fired(before: f32, after: f32) -> bool {
-    if after < REPEAT_DELAY {
+    let (delay, rate, _) = repeat_timing();
+    if after < delay {
         return false;
     }
     // The first repeat fires as the key crosses the initial delay.
-    if before < REPEAT_DELAY {
+    if before < delay {
         return true;
     }
-    ((after - REPEAT_DELAY) / REPEAT_RATE).floor() > ((before - REPEAT_DELAY) / REPEAT_RATE).floor()
+    ((after - delay) / rate).floor() > ((before - delay) / rate).floor()
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +703,22 @@ fn keyboard_set_key_repeat(enable: bool) -> Result<(), String> {
     state::with(|e| e.keys_mut().set_repeat(enable))
 }
 
+/// `Keyboard.setKeyRepeatTiming(delay, interval)` — how long a key is held
+/// before it repeats, and the time between repeats after that, in
+/// seconds (0.25 and 0.05 until set). Kept to 0.1–2 and 0.01–0.5.
+#[saule_export(class = "Keyboard", name = "setKeyRepeatTiming")]
+fn keyboard_set_key_repeat_timing(delay: f64, interval: f64) {
+    set_repeat_timing(delay, interval);
+}
+
+/// `Keyboard.getKeyRepeatTiming()` — the repeat delay and interval in use,
+/// in seconds.
+#[saule_export(class = "Keyboard", name = "getKeyRepeatTiming")]
+fn keyboard_get_key_repeat_timing() -> (f64, f64) {
+    let (delay, interval, _) = repeat_timing();
+    (f64::from(delay), f64::from(interval))
+}
+
 /// `Keyboard.hasKeyRepeat()` — whether key repeat is enabled.
 #[saule_export(class = "Keyboard", name = "hasKeyRepeat")]
 fn keyboard_has_key_repeat() -> Result<bool, String> {
@@ -870,6 +917,20 @@ mod tests {
         }
 
         assert_eq!(log_summary(), vec!["text:hello"]);
+    }
+
+    #[test]
+    fn a_repeat_timing_set_is_the_one_keys_repeat_at() {
+        set_repeat_timing(0.5, 0.1);
+        assert!(!repeat_fired(0.4, 0.45));
+        assert!(repeat_fired(0.45, 0.55));
+        assert!(!repeat_fired(0.55, 0.58));
+        assert!(repeat_fired(0.58, 0.61));
+        // Kept to what a keyboard can do: no repeat a thousand times a second.
+        set_repeat_timing(0.0, 0.0);
+        let (delay, interval, _) = repeat_timing();
+        assert_eq!((delay, interval), (0.1, 0.01));
+        set_repeat_timing(f64::from(REPEAT_DELAY), f64::from(REPEAT_RATE));
     }
 
     #[test]

@@ -4,11 +4,12 @@
 use super::*;
 use crate::event::Event;
 use crate::keyboard::{self, KeyState};
-use minifb::{CursorStyle, Key};
+use minifb::Key;
+
+use crate::pointer::Cursor;
 
 /// How long after a click a second one still counts as a double-click, and how
 /// far the pointer may drift in between.
-const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const DOUBLE_CLICK_SLOP: f64 = 4.0;
 
 impl Engine {
@@ -40,23 +41,13 @@ impl Engine {
     /// Swap the cursor image. Unknown names are rejected rather than silently
     /// ignored, so a typo surfaces at the call site.
     pub(crate) fn set_cursor(&mut self, style: &str) -> Result<(), String> {
-        let cursor = match style {
-            "arrow" => CursorStyle::Arrow,
-            "ibeam" | "text" => CursorStyle::Ibeam,
-            "crosshair" => CursorStyle::Crosshair,
-            "hand" | "openhand" => CursorStyle::OpenHand,
-            "grab" | "closedhand" => CursorStyle::ClosedHand,
-            "resizeleftright" | "ew" => CursorStyle::ResizeLeftRight,
-            "resizeupdown" | "ns" => CursorStyle::ResizeUpDown,
-            "resizeall" | "move" => CursorStyle::ResizeAll,
-            other => {
-                return Err(format!(
-                    "Mouse.setCursor: unknown cursor {other:?} — expected one of \
-                     arrow, ibeam, crosshair, hand, grab, resizeleftright, \
-                     resizeupdown, resizeall"
-                ));
-            }
-        };
+        let cursor = Cursor::named(style).ok_or_else(|| {
+            format!(
+                "Mouse.setCursor: unknown cursor {style:?} — expected one of \
+                 arrow, ibeam, crosshair, hand, grab, resizeleftright, \
+                 resizeupdown, resizeall, resizenwse, resizenesw"
+            )
+        })?;
         self.backend.set_cursor(cursor);
         Ok(())
     }
@@ -181,7 +172,7 @@ impl Engine {
                 let slot = (button - 1) as usize;
                 let now = Instant::now();
                 let double = self.last_click[slot].is_some_and(|(at, px, py)| {
-                    now.duration_since(at) <= DOUBLE_CLICK_WINDOW
+                    now.duration_since(at).as_secs_f64() <= crate::mouse::double_click_time()
                         && (x - px).abs() <= DOUBLE_CLICK_SLOP
                         && (y - py).abs() <= DOUBLE_CLICK_SLOP
                 });

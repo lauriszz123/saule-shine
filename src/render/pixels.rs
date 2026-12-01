@@ -227,6 +227,37 @@ impl Renderer {
         Ok(())
     }
 
+    /// Overwrite the rectangle `x, y`, `w`×`h` of an image with that part of
+    /// a frame (`upload_opaque`): `rows` are its rows one after another,
+    /// `w * 4` bytes each. The rest stays as it was: an app that changed a
+    /// little of its window sends only that.
+    pub(crate) fn upload_opaque_rect(
+        &mut self,
+        handle: i64,
+        rows: &[u8],
+        (x, y, w, h): (usize, usize, usize, usize),
+    ) -> Result<(), String> {
+        let idx = self.canvas_index(handle, "Compositor")?;
+        let Some((iw, ih)) = self.canvases[idx].value.as_ref().map(|s| (s.w, s.h)) else {
+            return Err("Compositor: no such image".into());
+        };
+        if w == 0 || h == 0 || x + w > iw || y + h > ih || rows.len() < w * h * 4 {
+            return Err(format!("Compositor: a {w}×{h} part at {x},{y} of a {iw}×{ih} frame"));
+        }
+        if self.upload_frame_rect(idx, rows, (x, y, w, h)) {
+            return Ok(());
+        }
+        let dst = self.pixels_mut(handle, "Compositor")?;
+        for (row, src) in rows.chunks_exact(w * 4).take(h).enumerate() {
+            let at = (y + row) * iw + x;
+            let (pixels, _) = src.as_chunks::<4>();
+            for (px, p) in dst.buf[at..at + w].iter_mut().zip(pixels) {
+                *px = 0xFF00_0000 | u32::from_le_bytes([p[0], p[1], p[2], 0]);
+            }
+        }
+        Ok(())
+    }
+
     /// Overwrite these pixels with another image's, which must be the same
     /// size — how an undo puts a snapshot back.
     pub(crate) fn replace_pixels(&mut self, handle: i64, from: i64) -> Result<(), String> {

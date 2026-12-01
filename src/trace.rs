@@ -41,6 +41,10 @@
 //! `SHINE_TRACE_FRAMES=/some/file` appends there instead, for a program
 //! whose stderr isn't a terminal: an app a display server started.
 //!
+//! `SHINE_TRACE_SLOW=MS` reports frames of `MS` milliseconds of work and
+//! more as slow, in place of 100: on a fast machine, the frames that are
+//! the slow ones on a netbook a dozen times slower.
+//!
 //! Off unless the variable is set; when off, each hook is one cached check.
 
 use std::cell::{Cell, RefCell};
@@ -103,8 +107,19 @@ const ZERO: Totals = Totals {
 type Calls = HashMap<(&'static str, u32), (Duration, u32)>;
 
 /// A frame whose work (everything but the pacing sleep) takes this long is
-/// reported on its own.
-const SLOW_FRAME: Duration = Duration::from_millis(100);
+/// reported on its own: 100 ms, or `SHINE_TRACE_SLOW` milliseconds, for
+/// finding on a fast machine the frames that are the slow ones on a slow
+/// one.
+fn slow_frame_time() -> Duration {
+    static TIME: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| {
+        std::env::var("SHINE_TRACE_SLOW")
+            .ok()
+            .and_then(|ms| ms.trim().parse::<f64>().ok())
+            .filter(|ms| *ms > 0.0)
+            .map_or(Duration::from_millis(100), |ms| Duration::from_secs_f64(ms / 1000.0))
+    })
+}
 
 thread_local! {
     static TOTALS: Cell<Totals> = const { Cell::new(ZERO) };
@@ -286,7 +301,7 @@ fn slow_frame(now: Instant, present: Duration, idle: Duration) {
         return;
     };
     let work = now.duration_since(began).saturating_sub(idle);
-    if work < SLOW_FRAME {
+    if work < slow_frame_time() {
         return;
     }
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;

@@ -93,6 +93,12 @@ impl ConsoleGpu {
         if let Some(why) = gpu::turned_off() {
             return Err(why.into());
         }
+        // The system's own Mesa for its chips, where it keeps one apart
+        // (`SHINE_GL_DIR`): GBM and EGL both start inside.
+        gpu::libraries::with_own(|| ConsoleGpu::start(display))
+    }
+
+    fn start(display: &Display) -> Result<ConsoleGpu, String> {
         let gbm = Gbm::load()?;
         let (width, height) = display.size();
         // SAFETY: GBM calls with the card's open descriptor, which outlives
@@ -129,6 +135,20 @@ impl ConsoleGpu {
                     Err(e)
                 }
             }
+        }
+    }
+
+    /// Let go of a GPU that was tried and is not wanted (Mesa's software
+    /// renderer): the device, then its EGL display, which would otherwise
+    /// keep the driver's memory for good (see `gpu::end_display`), then
+    /// GBM's surface and device (`Drop`).
+    pub(super) fn give_up(mut self) {
+        let display = self.dev.as_ref().map(|dev| dev.display());
+        self.dev = None;
+        if let Some(display) = display {
+            // SAFETY: the device made on it is gone, and nothing else in
+            // this process made one on this screen.
+            unsafe { gpu::end_display(display) };
         }
     }
 

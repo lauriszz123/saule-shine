@@ -13,11 +13,18 @@
 //! With no audio device (a headless machine, a container), every call still
 //! works and nothing is heard: a game should not die for want of speakers.
 //! `Audio.isAvailable()` says which case this is.
+//!
+//! The device is open only while something plays, and for [`LINGER`]
+//! after: an open output mixes and sends silence all the time it is open,
+//! on a thread of its own. On a netbook's HD Audio under ALSA that thread
+//! took three quarters of a core, kernel time mostly, in a window manager
+//! that had played one short alert since it started. A sound played after
+//! the device was let go of opens it again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use saule_sdk::prelude::*;
@@ -38,9 +45,18 @@ struct Output {
     handle: OutputStreamHandle,
 }
 
+/// How long the device stays open after the last sound ended.
+const LINGER: Duration = Duration::from_secs(3);
+
 thread_local! {
     /// The device, opened on first use; `None` inside means there is none.
+    /// Let go of by [`let_go_when_quiet`] once nothing has played for
+    /// [`LINGER`], and opened again by the next sound.
     static OUTPUT: RefCell<Option<Option<Output>>> = const { RefCell::new(None) };
+    /// When something was last playing on the open device.
+    static HEARD: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether there is a device at all, once found out.
+    static AVAILABLE: Cell<Option<bool>> = const { Cell::new(None) };
     /// Every sink that may still be playing, for `Audio.stop()` and the
     /// active-source count.
     static SINKS: RefCell<Vec<std::sync::Weak<Sink>>> = const { RefCell::new(Vec::new()) };
@@ -57,15 +73,48 @@ fn with_output<R>(f: impl FnOnce(Option<&OutputStreamHandle>) -> R) -> R {
     OUTPUT.with(|o| {
         let mut o = o.borrow_mut();
         let out = o.get_or_insert_with(|| {
-            OutputStream::try_default()
+            let opened = OutputStream::try_default()
                 .ok()
                 .map(|(stream, handle)| Output {
                     _stream: stream,
                     handle,
-                })
+                });
+            AVAILABLE.with(|a| a.set(Some(opened.is_some())));
+            HEARD.with(|h| h.set(Some(Instant::now())));
+            opened
         });
         f(out.as_ref().map(|o| &o.handle))
     })
+}
+
+/// Whether any sound has something left to play (paused ones too: they
+/// play on where they were, on the device they were started on).
+fn anything_queued() -> bool {
+    SINKS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.retain(|w| w.upgrade().is_some_and(|k| !k.empty()));
+        !s.is_empty()
+    })
+}
+
+/// Let the device go once nothing has been playing on it for [`LINGER`].
+/// Called once a frame (`Engine::present`, `Engine::rest`). A device that
+/// was never there is left as found, so it is not looked for again.
+pub(crate) fn let_go_when_quiet() {
+    let open = OUTPUT.with(|o| matches!(*o.borrow(), Some(Some(_))));
+    if !open {
+        return;
+    }
+    let now = Instant::now();
+    if anything_queued() {
+        HEARD.with(|h| h.set(Some(now)));
+        return;
+    }
+    let quiet_since = HEARD.with(|h| h.get()).unwrap_or(now);
+    if now.duration_since(quiet_since) >= LINGER {
+        OUTPUT.with(|o| *o.borrow_mut() = None);
+        HEARD.with(|h| h.set(None));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +515,10 @@ fn audio_get_active_source_count() -> i64 {
 /// one, sources still work and are silent.
 #[saule_export(class = "Audio", name = "isAvailable")]
 fn audio_is_available() -> bool {
+    if let Some(known) = AVAILABLE.with(|a| a.get()) {
+        return known;
+    }
+    // Found out by opening it, which is let go of again soon after.
     with_output(|out| out.is_some())
 }
 
@@ -488,6 +541,35 @@ mod tests {
         looping.store(false, Ordering::Relaxed);
         assert_eq!(v.next(), Some(-0.5));
         assert_eq!(v.next(), None);
+    }
+
+    #[test]
+    fn the_device_is_let_go_of_when_quiet_and_opened_again_to_play() {
+        // Only where there is a device to open: elsewhere every source is
+        // silent and nothing is opened or let go of.
+        if !audio_is_available() {
+            return;
+        }
+        let open = || OUTPUT.with(|o| matches!(*o.borrow(), Some(Some(_))));
+        // Just found out: open, and kept while it lingers.
+        assert!(open());
+        let_go_when_quiet();
+        assert!(open());
+        // Quiet for longer than that: let go of.
+        HEARD.with(|h| h.set(Some(Instant::now() - LINGER - Duration::from_millis(1))));
+        let_go_when_quiet();
+        assert!(!open());
+        // Still known to be there, without opening it to ask.
+        assert!(audio_is_available());
+        assert!(!open());
+        // A sound opens it again, and keeps it while it plays.
+        let mut source = audio_new_source_from(&SoundData::new(8000, Some(8000)).unwrap());
+        source.play();
+        assert!(open());
+        HEARD.with(|h| h.set(Some(Instant::now() - LINGER - Duration::from_millis(1))));
+        let_go_when_quiet();
+        assert!(open(), "a sound still playing keeps the device");
+        source.stop();
     }
 
     #[test]

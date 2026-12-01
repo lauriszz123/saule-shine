@@ -160,6 +160,33 @@ mod tests {
     }
 
     #[test]
+    fn a_region_is_saved_on_its_own() {
+        // A 4x3 picture, each pixel's red its column and green its row.
+        let mut buf = Vec::new();
+        for row in 0..3u32 {
+            for col in 0..4u32 {
+                buf.push(0xFF00_0000 | (col << 16) | (row << 8));
+            }
+        }
+        let surface = Surface { buf, w: 4, h: 3 };
+        let path = std::env::temp_dir().join("saule_image_region.png");
+        save_region(&surface, path.to_str().unwrap(), 1, 1, 2, 2).expect("saved");
+        let Ok(back) = load(path.to_str().unwrap()) else {
+            panic!("decode failed");
+        };
+        assert_eq!((back.w, back.h), (2, 2));
+        assert_eq!(back.buf, vec![0xFF01_0100, 0xFF02_0100, 0xFF01_0200, 0xFF02_0200]);
+
+        // Past the edge, it is kept to what there is.
+        save_region(&surface, path.to_str().unwrap(), 3, 2, 10, 10).expect("saved");
+        let Ok(edge) = load(path.to_str().unwrap()) else {
+            panic!("decode failed");
+        };
+        assert_eq!((edge.w, edge.h), (1, 1));
+        assert_eq!(edge.buf, vec![0xFF03_0200]);
+    }
+
+    #[test]
     fn rgba_channels_land_in_argb_order() {
         // Opaque red, then half-transparent blue.
         let path = fixture(
@@ -238,14 +265,27 @@ mod tests {
 /// (non-premultiplied) ARGB, which is exactly what PNG wants, so the channels
 /// are just reordered on the way out.
 pub fn save(surface: &Surface, path: &str) -> Result<(), String> {
+    save_region(surface, path, 0, 0, surface.w, surface.h)
+}
+
+/// The part of `surface` from (`x`, `y`), `w` by `h` pixels, as a PNG at
+/// `path`: kept inside the surface, and at least one pixel either way.
+pub fn save_region(
+    surface: &Surface,
+    path: &str,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> Result<(), String> {
+    let x = x.min(surface.w.saturating_sub(1));
+    let y = y.min(surface.h.saturating_sub(1));
+    let w = w.clamp(1, surface.w - x);
+    let h = h.clamp(1, surface.h - y);
     let file = std::fs::File::create(Path::new(path))
         .map_err(|e| format!("Graphics.saveImage: cannot create {path:?}: {e}"))?;
 
-    let mut encoder = png::Encoder::new(
-        std::io::BufWriter::new(file),
-        surface.w as u32,
-        surface.h as u32,
-    );
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
 
@@ -253,10 +293,13 @@ pub fn save(surface: &Surface, path: &str) -> Result<(), String> {
         .write_header()
         .map_err(|e| format!("Graphics.saveImage: cannot write {path:?}: {e}"))?;
 
-    let mut raw = Vec::with_capacity(surface.buf.len() * 4);
-    for &px in &surface.buf {
-        let [a, r, g, b] = px.to_be_bytes();
-        raw.extend_from_slice(&[r, g, b, a]);
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        let start = row * surface.w + x;
+        for &px in &surface.buf[start..start + w] {
+            let [a, r, g, b] = px.to_be_bytes();
+            raw.extend_from_slice(&[r, g, b, a]);
+        }
     }
 
     writer

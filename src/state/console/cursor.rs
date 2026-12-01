@@ -12,7 +12,7 @@
 //! The images are written out as text below: `#` is the outline, `.` the
 //! fill, and a space is transparent.
 
-use minifb::CursorStyle;
+use crate::pointer::Cursor;
 
 pub(super) struct Shape {
     rows: &'static [&'static str],
@@ -69,12 +69,126 @@ const CROSSHAIR: Shape = Shape {
     hotspot: (5, 5),
 };
 
-/// The image for a cursor style. Styles without an image of their own (the
-/// hands and resize arrows) use the arrow for now.
-pub(super) fn shape(style: CursorStyle) -> &'static Shape {
+const RESIZE_LEFT_RIGHT: Shape = Shape {
+    rows: &[
+        "    ###       ###",
+        "   ##.#       #.##",
+        "  ##..#       #..##",
+        " ##...#########...##",
+        "##.................#",
+        "#..................#",
+        "##.................#",
+        " ##...#########...##",
+        "  ##..#       #..##",
+        "   ##.#       #.##",
+        "    ###       ###",
+    ],
+    hotspot: (10, 5),
+};
+
+const RESIZE_UP_DOWN: Shape = Shape {
+    rows: &[
+        "   #####",
+        "  ##...##",
+        " ##.....##",
+        "##.......##",
+        "#.........#",
+        "####...####",
+        "   #...#",
+        "   #...#",
+        "   #...#",
+        "   #...#",
+        "   #...#",
+        "   #...#",
+        "   #...#",
+        "####...####",
+        "#.........#",
+        "##.......##",
+        " ##.....##",
+        "  ##...##",
+        "   #####",
+    ],
+    hotspot: (5, 9),
+};
+
+const RESIZE_DIAGONAL_DOWN: Shape = Shape {
+    rows: &[
+        "########",
+        "#......#",
+        "#.....##",
+        "#....##",
+        "#.....##",
+        "#..#...##",
+        "#.###...##",
+        "### ##...## ###",
+        "     ##...###.#",
+        "      ##...#..#",
+        "       ##.....#",
+        "        ##....#",
+        "       ##.....#",
+        "       #......#",
+        "       ########",
+    ],
+    hotspot: (7, 7),
+};
+
+const RESIZE_DIAGONAL_UP: Shape = Shape {
+    rows: &[
+        "       ########",
+        "       #......#",
+        "       ##.....#",
+        "        ##....#",
+        "       ##.....#",
+        "      ##...#..#",
+        "     ##...###.#",
+        "### ##...## ###",
+        "#.###...##",
+        "#..#...##",
+        "#.....##",
+        "#....##",
+        "#.....##",
+        "#......#",
+        "########",
+    ],
+    hotspot: (7, 7),
+};
+
+const RESIZE_ALL: Shape = Shape {
+    rows: &[
+        "        #####",
+        "       ##...##",
+        "      ##.....##",
+        "     ##.......##",
+        "    ##.........##",
+        "   ##.###...###.##",
+        "  ##..# #...# #..##",
+        " ##...###...###...##",
+        "##.................#",
+        "#..................#",
+        "##.................#",
+        " ##...###...###...##",
+        "  ##..# #...# #..##",
+        "   ##.###...###.##",
+        "    ##.........##",
+        "     ##.......##",
+        "      ##.....##",
+        "       ##...##",
+        "        #####",
+    ],
+    hotspot: (10, 9),
+};
+
+/// The image for a cursor style. The hands, which have no image of their
+/// own yet, use the arrow.
+pub(super) fn shape(style: Cursor) -> &'static Shape {
     match style {
-        CursorStyle::Ibeam => &IBEAM,
-        CursorStyle::Crosshair => &CROSSHAIR,
+        Cursor::Ibeam => &IBEAM,
+        Cursor::Crosshair => &CROSSHAIR,
+        Cursor::ResizeLeftRight => &RESIZE_LEFT_RIGHT,
+        Cursor::ResizeUpDown => &RESIZE_UP_DOWN,
+        Cursor::ResizeDiagonalDown => &RESIZE_DIAGONAL_DOWN,
+        Cursor::ResizeDiagonalUp => &RESIZE_DIAGONAL_UP,
+        Cursor::ResizeAll => &RESIZE_ALL,
         _ => &ARROW,
     }
 }

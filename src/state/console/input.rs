@@ -339,6 +339,15 @@ pub(super) struct Input {
     /// When a key was last pressed: a tap straight after is a hand
     /// brushing the pad.
     typed: Option<Instant>,
+    /// Which setting of the key repeat timing the keyboards were last
+    /// given (see [`crate::keyboard::repeat_timing`]): the kernel repeats
+    /// a held key's character, and is told the same timing as Shine's own
+    /// repeat of the key.
+    repeat_given: u64,
+    /// How many things other than the pointer moving have come in: a key,
+    /// a button, a touch, the wheel, a device come or gone. What tells a
+    /// wait that only the pointer moved (see `Console::rest`).
+    happened: u64,
 }
 
 impl Input {
@@ -362,6 +371,8 @@ impl Input {
             tap: None,
             drag: None,
             typed: None,
+            repeat_given: 0,
+            happened: 0,
         };
         input.scan();
         input
@@ -385,9 +396,35 @@ impl Input {
                 && let Some(device) = Device::open(path)
             {
                 self.devices.push(device);
+                self.happened += 1;
             }
         }
+        // A keyboard plugged in repeats as the others do.
+        self.repeat_given = 0;
         self.tell();
+    }
+
+    /// Give every device the key repeat timing in use, when it has been set
+    /// since they were last given it. A device that is not a keyboard
+    /// refuses, which is nothing.
+    fn give_repeat(&mut self) {
+        let (delay, interval, set) = crate::keyboard::repeat_timing();
+        if set == 0 || set == self.repeat_given {
+            return;
+        }
+        self.repeat_given = set;
+        // `EVIOCSREP`: `_IOW('E', 0x03, unsigned int[2])`, the delay and the
+        // period, in milliseconds.
+        const EVIOCSREP: libc::Ioctl = 0x4008_4503_u32 as libc::Ioctl;
+        let timing: [libc::c_uint; 2] = [
+            (delay * 1000.0).round() as libc::c_uint,
+            (interval * 1000.0).round() as libc::c_uint,
+        ];
+        for device in &self.devices {
+            // SAFETY: the request reads two `unsigned int`s, which `timing`
+            // is, from a descriptor this process has open.
+            unsafe { libc::ioctl(device.file.as_raw_fd(), EVIOCSREP, timing.as_ptr()) };
+        }
     }
 
     /// Say what devices there are now.
@@ -399,11 +436,33 @@ impl Input {
         &self.held
     }
 
+    /// Whether anything is under way that moves by itself, frame by frame,
+    /// with nothing arriving from a device: a tap holding its button down
+    /// for a moment, the click a drag starts with, a scroll carrying on.
+    /// While one is, the loop is not to wait for input.
+    pub(super) fn moving(&self) -> bool {
+        self.tap.is_some()
+            || self.drag == Some(false)
+            || self.devices.iter().any(|d| d.pad.as_ref().is_some_and(|p| p.coasting()))
+    }
+
+    /// What can be waited on for input to arrive: each device's descriptor.
+    pub(super) fn fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.devices.iter().map(|d| d.file.as_raw_fd()).collect()
+    }
+
+    /// When the devices are next looked for: a keyboard or a mouse plugged
+    /// in is noticed then, however long nothing else happens.
+    pub(super) fn next_scan(&self) -> std::time::Duration {
+        RESCAN_EVERY.saturating_sub(self.last_scan.elapsed())
+    }
+
     /// Read everything the devices have for us, without waiting.
     pub(super) fn pump(&mut self) {
         if self.last_scan.elapsed() >= RESCAN_EVERY {
             self.scan();
         }
+        self.give_repeat();
         // The loop has looked at the buttons since the last pump.
         self.buttons.next();
         // A tap lets go of its button, having held it at least a frame.
@@ -481,6 +540,7 @@ impl Input {
             self.apply_absolute(i);
         }
         if !gone.is_empty() {
+            self.happened += 1;
             for i in gone.into_iter().rev() {
                 self.devices.remove(i);
             }
@@ -489,11 +549,22 @@ impl Input {
 
         self.wheel = self.wheel_acc;
         self.wheel_acc = (0.0, 0.0);
+        if self.wheel != (0.0, 0.0) {
+            self.happened += 1;
+        }
+    }
+
+    /// How many things other than the pointer moving have come in so far.
+    pub(super) fn happened(&self) -> u64 {
+        self.happened
     }
 
     fn event(&mut self, device: usize, kind: u16, code: u16, value: i32, at: f64) {
         match kind {
-            EV_KEY => self.key(device, code, value),
+            EV_KEY => {
+                self.happened += 1;
+                self.key(device, code, value)
+            }
             // The end of one report (`SYN_REPORT`).
             EV_SYN if code == 0 => self.report(device, at),
             EV_REL => match code {

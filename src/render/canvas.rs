@@ -168,17 +168,23 @@ impl Renderer {
     }
 
     /// Composite a canvas onto the current target at `(x, y)`, its corners
-    /// rounded off to `radius`: `Graphics.drawRounded`.
+    /// rounded off to `radius`: `Graphics.drawRounded`. With `width` or
+    /// `height`, only that much of it from its top left, that part's
+    /// corners rounded.
     pub(crate) fn draw_rounded(
         &mut self,
         handle: i64,
         x: f64,
         y: f64,
         radius: f64,
+        width: Option<f64>,
+        height: Option<f64>,
     ) -> Result<(), String> {
         let idx = self.canvas_index(handle, "Graphics.drawRounded")?;
         let (w, h) = self.canvas_size(idx, "Graphics.drawRounded")?;
-        let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+        let w = width.map_or(w as f64, |given| given.clamp(0.0, w as f64));
+        let h = height.map_or(h as f64, |given| given.clamp(0.0, h as f64));
+        let frame = Rect::new(0.0, 0.0, w, h);
         let paint = Paint {
             corner_radius: radius.max(0.0),
             ..self.blit_paint()
@@ -314,6 +320,20 @@ impl Renderer {
     }
 
     /// Encode a canvas, image, or the screen (handle `0`) as a PNG on disk.
+    /// The part of the screen from (`x`, `y`), `w` by `h` pixels, as a PNG
+    /// at `path`: `Graphics.captureScreenshot` with a rectangle.
+    pub(crate) fn save_screen_region(
+        &mut self,
+        path: &str,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<(), String> {
+        self.sync_cpu(Which::Screen);
+        crate::image::save_region(&self.screen, path, x, y, w, h)
+    }
+
     pub(crate) fn save_image(&mut self, handle: i64, path: &str) -> Result<(), String> {
         let surface = if handle == 0 {
             self.sync_cpu(Which::Screen);

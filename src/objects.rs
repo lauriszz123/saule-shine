@@ -636,10 +636,22 @@ fn graphics_draw(
 /// A window manager draws app windows this way: the corners come off the
 /// image itself, so whatever is behind — a wallpaper, another window — is
 /// left as it was.
+///
+/// `width` and `height`, when given, draw only that much of the image from
+/// its top left, with the corners of that part rounded: for an image
+/// bigger than the place it goes (an app's frame from before its window
+/// shrank).
 #[saule_export(class = "Graphics", name = "drawRounded", sig(texture = "Drawable"))]
-fn graphics_draw_rounded(texture: SValue, x: f64, y: f64, radius: f64) -> Result<(), String> {
+fn graphics_draw_rounded(
+    texture: SValue,
+    x: f64,
+    y: f64,
+    radius: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<(), String> {
     let handle = texture_handle(&texture, "Graphics.drawRounded")?;
-    state::draw(|gfx| gfx.draw_rounded(handle, x, y, radius))?
+    state::draw(|gfx| gfx.draw_rounded(handle, x, y, radius, width, height))?
 }
 
 /// `Graphics.drawq(texture, quad [, x, y, r, sx, sy, ox, oy])` — draw the
@@ -676,9 +688,27 @@ fn graphics_drawq(
     })?
 }
 
-/// `Graphics.captureScreenshot(path)` — write what is on screen to `path` as
-/// a PNG.
+/// `Graphics.captureScreenshot(path [, x, y, width, height])` — write what
+/// is on screen to `path` as a PNG: all of it, or the part from (`x`, `y`)
+/// `width` by `height` screen pixels, kept inside the screen.
 #[saule_export(class = "Graphics", name = "captureScreenshot")]
-fn graphics_capture_screenshot(path: String) -> Result<(), String> {
-    state::draw(|gfx| gfx.save_image(0, &path))?
+fn graphics_capture_screenshot(
+    path: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<(), String> {
+    match (x, y, width, height) {
+        (Some(x), Some(y), Some(w), Some(h)) => state::draw(|gfx| {
+            gfx.save_screen_region(
+                &path,
+                x.max(0.0) as usize,
+                y.max(0.0) as usize,
+                w.max(1.0) as usize,
+                h.max(1.0) as usize,
+            )
+        })?,
+        _ => state::draw(|gfx| gfx.save_image(0, &path))?,
+    }
 }

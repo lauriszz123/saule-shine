@@ -384,6 +384,12 @@ impl Pad {
         }
     }
 
+    /// Whether a scroll let go of while moving is still carrying on: it
+    /// needs a frame a frame, whatever else happens.
+    pub(super) fn coasting(&self) -> bool {
+        self.coasting.is_some()
+    }
+
     /// What a scroll that is carrying on scrolls in the next `seconds`:
     /// asked every frame, pad touched or not. As shares of the pad, like
     /// [`Motion::scroll`].

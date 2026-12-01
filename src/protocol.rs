@@ -19,6 +19,9 @@
 //! | `attach(id, pixels, w, h)` | shared memory of `w×h` 32-bit pixels, sent once per size |
 //! | `commit(id)` | a new frame is in the pixels; **waited for**: the server has taken it when this returns, so the app may draw the next — which also paces the app to the server |
 //! | `setTitle(id, title)`, `setCursor(id, name)`, `close(id)` | one-way |
+//! | `commit(id, x, y, w, h)` | as `commit(id)`, the frame's pixels in that rectangle only having changed: only they are taken in |
+//! | `gpu()` | → `[imports, major, minor, es]`: whether the server takes GPU buffers (`attachShared`), and its OpenGL version |
+//! | `setApp(id, app)` | one-way: what app the window is, for a process that shows other programs' windows (a Wayland bridge) |
 //! | `getClipboard() -> text`, `setClipboard(text)` | the clipboard the server keeps for all its apps, so that what is copied in one is pasted in another |
 //!
 //! **Server → app**, one-way calls on `events`:

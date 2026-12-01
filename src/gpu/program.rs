@@ -239,6 +239,7 @@ pub(crate) struct BlitProgram {
     pub(crate) sub: Option<glow::UniformLocation>,
     pub(crate) tint: Option<glow::UniformLocation>,
     pub(crate) radius: Option<glow::UniformLocation>,
+    pub(crate) uv_map: Option<glow::UniformLocation>,
 }
 
 /// Which blit shader a draw needs (see [`link_variant`]).
@@ -254,6 +255,15 @@ pub(crate) struct BlitKey {
     pub(crate) nearest: bool,
     /// The image's alpha bytes mean nothing: read as opaque.
     pub(crate) opaque: bool,
+    /// The whole of an image, square to the target and sampled smoothly
+    /// (or at its own size): where each pixel reads is worked out at the
+    /// corners and carried across, and the image's own edge is the edge
+    /// the texture clamps to, so a pixel is one texture read and the tint.
+    /// The general shader works out where to read, and keeps it inside the
+    /// region, at every pixel: seventeen instructions a pixel on a chip
+    /// that runs them all (Intel's third generation), where a window or a
+    /// wallpaper is most of the screen.
+    pub(crate) simple: bool,
 }
 
 impl BlitProgram {
@@ -274,9 +284,12 @@ impl BlitProgram {
             uniform float pad;
             uniform vec3 row0;
             uniform vec3 row1;
+            uniform vec4 uvMap;
             varying vec2 local;
+            varying vec2 uv;
             void main() {
                 local = corner * (size + 2.0 * pad) - pad;
+                uv = (local + uvMap.xy) * uvMap.zw;
                 vec2 device = vec2(dot(row0, vec3(local, 1.0)), dot(row1, vec3(local, 1.0)));
                 gl_Position = vec4(device / target * 2.0 - 1.0, 0.0, 1.0);
             }";
@@ -287,8 +300,23 @@ impl BlitProgram {
             uniform vec4 tint;
             uniform float radius;
             varying vec2 local;
+            varying vec2 uv;
 
             void main() {
+            #ifdef SIMPLE
+                vec4 sampled = texture2D(image, uv);
+            #ifdef OPAQUE
+                sampled.a = 1.0;
+            #endif
+                float cover = 1.0;
+            #if MODE >= 5
+                // Replace and premultiplied leave a see-through pixel as it
+                // is only by not drawing it; the rest blend it to nothing.
+                if (sampled.a <= 0.0) {
+                    discard;
+                }
+            #endif
+            #else
                 vec2 p = local;
                 // Whether the pixel is drawn at all: nothing, where any of these is.
                 float keep = 1.0;
@@ -321,6 +349,7 @@ impl BlitProgram {
                 if (keep * cover * sampled.a <= 0.0) {
                     discard;
                 }
+            #endif
                 vec4 colour = sampled * tint;
                 float sa = colour.a * cover;
             #if MODE == 0
@@ -347,6 +376,7 @@ impl BlitProgram {
             (key.rounded, "ROUNDED"),
             (key.nearest, "NEAREST"),
             (key.opaque, "OPAQUE"),
+            (key.simple, "SIMPLE"),
         ] {
             if on {
                 defines.push_str(&format!("#define {name}\n"));
@@ -367,6 +397,7 @@ impl BlitProgram {
                 sub: uniform(gl, program, "sub"),
                 tint: uniform(gl, program, "tint"),
                 radius: uniform(gl, program, "radius"),
+                uv_map: uniform(gl, program, "uvMap"),
                 program,
             })
         }
@@ -635,90 +666,93 @@ impl GlyphProgram {
 /// as [`ShapeProgram`] without a gradient, but everything a shape needs
 /// carried by its vertices instead of uniforms, so a run of rectangles and
 /// kept shapes is one draw.
+///
+/// Every shape's coverage is read from the shape atlas, a rectangle's too
+/// (from one texel that is all of it, its partly covered edges cut off as
+/// pieces of their own, each of one coverage, which the vertices' colour
+/// carries: see `gpu::fill`), and the blend mode is compiled in. So what
+/// each pixel costs is one texture read and a multiply. On a chip that runs
+/// every branch of a shader for every pixel (Intel's third generation:
+/// Mesa flattens them) the shader that chose between a mask and a
+/// rectangle, worked out a rectangle's coverage in four steps and chose
+/// among the blend modes was 47 instructions a pixel, and the pixels of a
+/// window are most of them this shader's: it was what a frame cost there.
 pub(crate) struct FillBatchProgram {
     pub(crate) program: glow::Program,
-    pub(crate) target: Option<glow::UniformLocation>,
-    pub(crate) mask_scale: Option<glow::UniformLocation>,
-    pub(crate) mode: Option<glow::UniformLocation>,
+}
+
+/// Which batch shader a run needs (see [`link_variant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BatchKey {
+    /// What the blend stage is given (see `gpu::fill_mode`).
+    pub(crate) mode: u8,
+    /// No antialiasing: a pixel of a kept shape is in or out.
+    pub(crate) hard: bool,
+    /// Pictures among the shapes, from the atlas of them: a second texture
+    /// read a pixel, which a run without any does not pay for.
+    pub(crate) pictures: bool,
 }
 
 impl FillBatchProgram {
-    pub(crate) unsafe fn new(gl: &glow::Context, es: bool) -> Result<FillBatchProgram, String> {
+    pub(crate) unsafe fn new(gl: &glow::Context, es: bool, key: BatchKey) -> Result<FillBatchProgram, String> {
+        // Places come in clip space and coverage in the atlas's own
+        // units, both worked out as a square is added (`batch::add`): a
+        // chip with no vertex hardware runs this for every corner of every
+        // square in an interpreter on the processor, where the division,
+        // the multiplies and the adds were as much again as the rest.
         let vertex = "
             attribute vec2 position;
-            attribute vec4 rectIn;
             attribute vec4 colourIn;
-            attribute vec4 maskIn;
-            attribute vec2 flagsIn;
-            uniform vec2 target;
-            varying vec4 rect;
+            attribute vec3 uvIn;
             varying vec4 colour;
-            varying vec4 mask;
-            varying vec2 flags;
+            varying vec3 uv;
             void main() {
-                rect = rectIn;
                 colour = colourIn;
-                mask = maskIn;
-                flags = flagsIn;
-                gl_Position = vec4(position / target * 2.0 - 1.0, 0.0, 1.0);
+                uv = uvIn;
+                gl_Position = vec4(position, 0.0, 1.0);
             }";
         let fragment = "
             uniform sampler2D shapes;
-            uniform float maskScale;
-            uniform float mode;
-            varying vec4 rect;
+            uniform sampler2D pictures;
             varying vec4 colour;
-            varying vec4 mask;
-            varying vec2 flags;
+            // Where in the atlas, and (third) whether it is the pictures'.
+            varying vec3 uv;
 
             void main() {
-                vec2 pixel = floor(gl_FragCoord.xy);
-                float c;
-                if (flags.x > 0.5) {
-                    c = texture2D(shapes, (mask.zw + pixel - mask.xy + 0.5) * maskScale).r;
-                } else {
-                    float inside = 0.0;
-                    for (int s = 0; s < 4; s++) {
-                        float sy = pixel.y + (float(s) + 0.5) / 4.0;
-                        if (sy >= rect.y && sy < rect.w) {
-                            inside += 1.0;
-                        }
-                    }
-                    float across = clamp(min(pixel.x + 1.0, rect.z) - max(pixel.x, rect.x), 0.0, 1.0);
-                    c = inside / 4.0 * across;
-                }
-                if (flags.y < 0.5) {
-                    c = c >= 0.5 ? 1.0 : 0.0;
-                }
-                if (c <= 0.0) {
-                    discard;
-                }
+                float c = texture2D(shapes, uv.xy).r;
+            #ifdef HARD
+                c = step(0.5, c);
+            #endif
                 float sa = colour.a * c;
-                if (mode < 0.5 || (mode > 0.5 && mode < 2.5)) {
-                    shineColour = vec4(colour.rgb, sa);
-                } else if (mode < 3.5) {
-                    shineColour = vec4(colour.rgb * sa + 1.0 - sa, colour.a * sa + 1.0 - sa);
-                } else {
-                    shineColour = vec4(colour.rgb * sa, sa);
-                }
+            #ifdef PICTURES
+                // A picture: its own colour, tinted. Only in the alpha mode,
+                // where what the blend stage is given is the colour and how
+                // much of it, for a shape and a picture alike.
+                vec4 picture = texture2D(pictures, uv.xy) * colour;
+                shineColour = mix(vec4(colour.rgb, sa), picture, uv.z);
+            #elif MODE == 0
+                shineColour = vec4(colour.rgb, sa);
+            #elif MODE == 3
+                shineColour = vec4(colour.rgb * sa + 1.0 - sa, colour.a * sa + 1.0 - sa);
+            #else
+                shineColour = vec4(colour.rgb * sa, sa);
+            #endif
             }";
+        let mut defines = format!("#define MODE {}\n", key.mode);
+        if key.hard {
+            defines.push_str("#define HARD\n");
+        }
+        if key.pictures {
+            defines.push_str("#define PICTURES\n");
+        }
         // SAFETY: the caller's context is current.
         unsafe {
-            let program = link_with(
-                gl,
-                es,
-                vertex,
-                fragment,
-                &["position", "rectIn", "colourIn", "maskIn", "flagsIn"],
-            )?;
+            let program =
+                link_variant(gl, es, &defines, vertex, fragment, &["position", "colourIn", "uvIn"])?;
             gl.use_program(Some(program));
             gl.uniform_1_i32(uniform(gl, program, "shapes").as_ref(), 1);
-            Ok(FillBatchProgram {
-                target: uniform(gl, program, "target"),
-                mask_scale: uniform(gl, program, "maskScale"),
-                mode: uniform(gl, program, "mode"),
-                program,
-            })
+            gl.uniform_1_i32(uniform(gl, program, "pictures").as_ref(), 2);
+            Ok(FillBatchProgram { program })
         }
     }
 }

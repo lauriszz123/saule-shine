@@ -3,7 +3,9 @@
 //! GPU (`crate::gpu`) — or, without one, through X11 shared memory on Linux
 //! and minifb elsewhere.
 
-use minifb::{CursorStyle, Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
+
+use crate::pointer::Cursor;
 
 use super::backend::Backend;
 use crate::keyboard::TextCollector;
@@ -331,8 +333,8 @@ impl Backend for Desktop {
         self.window.topmost(topmost);
     }
 
-    fn set_cursor(&mut self, cursor: CursorStyle) {
-        self.window.set_cursor_style(cursor);
+    fn set_cursor(&mut self, cursor: Cursor) {
+        self.window.set_cursor_style(cursor.minifb());
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {

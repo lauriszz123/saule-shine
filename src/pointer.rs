@@ -266,3 +266,98 @@ mod tests {
         assert_eq!(wheel((0.0, 1.0)), (0.0, 1.0));
     }
 }
+
+/// What the pointer looks like: Shine's own, so that a backend without a
+/// shape (a diagonal resize, on minifb) can stand in another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cursor {
+    Arrow,
+    Ibeam,
+    Crosshair,
+    OpenHand,
+    ClosedHand,
+    ResizeLeftRight,
+    ResizeUpDown,
+    ResizeAll,
+    /// Top left to bottom right, as a window's top-left and bottom-right
+    /// corners resize.
+    ResizeDiagonalDown,
+    /// Bottom left to top right.
+    ResizeDiagonalUp,
+}
+
+impl Cursor {
+    /// The cursor called `name`, as `Mouse.setCursor` takes them.
+    pub(crate) fn named(name: &str) -> Option<Cursor> {
+        Some(match name {
+            "arrow" => Cursor::Arrow,
+            "ibeam" | "text" => Cursor::Ibeam,
+            "crosshair" => Cursor::Crosshair,
+            "hand" | "openhand" => Cursor::OpenHand,
+            "grab" | "closedhand" => Cursor::ClosedHand,
+            "resizeleftright" | "ew" => Cursor::ResizeLeftRight,
+            "resizeupdown" | "ns" => Cursor::ResizeUpDown,
+            "resizeall" | "move" => Cursor::ResizeAll,
+            "resizenwse" | "nwse" => Cursor::ResizeDiagonalDown,
+            "resizenesw" | "nesw" => Cursor::ResizeDiagonalUp,
+            _ => return None,
+        })
+    }
+
+    /// Its name, as `named` takes it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Cursor::Arrow => "arrow",
+            Cursor::Ibeam => "ibeam",
+            Cursor::Crosshair => "crosshair",
+            Cursor::OpenHand => "hand",
+            Cursor::ClosedHand => "grab",
+            Cursor::ResizeLeftRight => "resizeleftright",
+            Cursor::ResizeUpDown => "resizeupdown",
+            Cursor::ResizeAll => "resizeall",
+            Cursor::ResizeDiagonalDown => "resizenwse",
+            Cursor::ResizeDiagonalUp => "resizenesw",
+        }
+    }
+
+    /// minifb's nearest: it has no diagonals.
+    pub(crate) fn minifb(self) -> minifb::CursorStyle {
+        use minifb::CursorStyle;
+        match self {
+            Cursor::Arrow => CursorStyle::Arrow,
+            Cursor::Ibeam => CursorStyle::Ibeam,
+            Cursor::Crosshair => CursorStyle::Crosshair,
+            Cursor::OpenHand => CursorStyle::OpenHand,
+            Cursor::ClosedHand => CursorStyle::ClosedHand,
+            Cursor::ResizeLeftRight => CursorStyle::ResizeLeftRight,
+            Cursor::ResizeUpDown => CursorStyle::ResizeUpDown,
+            Cursor::ResizeAll | Cursor::ResizeDiagonalDown | Cursor::ResizeDiagonalUp => {
+                CursorStyle::ResizeAll
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::Cursor;
+
+    #[test]
+    fn every_cursor_is_known_by_its_own_name() {
+        for cursor in [
+            Cursor::Arrow,
+            Cursor::Ibeam,
+            Cursor::Crosshair,
+            Cursor::OpenHand,
+            Cursor::ClosedHand,
+            Cursor::ResizeLeftRight,
+            Cursor::ResizeUpDown,
+            Cursor::ResizeAll,
+            Cursor::ResizeDiagonalDown,
+            Cursor::ResizeDiagonalUp,
+        ] {
+            assert_eq!(Cursor::named(cursor.name()), Some(cursor));
+        }
+        assert_eq!(Cursor::named("sideways"), None);
+    }
+}

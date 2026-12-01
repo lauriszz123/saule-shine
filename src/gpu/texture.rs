@@ -141,6 +141,30 @@ impl Texture {
         }
     }
 
+    /// Replace the pixels of the rectangle at `x, y`, `w`×`h`, with `bytes`
+    /// (B, G, R, A in memory, its rows one after another), which must be
+    /// inside the texture.
+    pub(crate) fn upload_rect(&self, bytes: &[u8], (x, y, w, h): (usize, usize, usize, usize)) {
+        super::batch::flush(&self.dev);
+        let gl = &self.dev.gl;
+        // SAFETY: GL calls on the current context; the caller checked the
+        // rectangle is inside the texture and `bytes` holds `w * h` pixels.
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                x as i32,
+                y as i32,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&bytes[..w * h * 4])),
+            );
+        }
+    }
+
     /// Copy every pixel back into `buf`, which is the texture's size.
     pub(crate) fn read(&self, buf: &mut [u32]) {
         super::batch::flush(&self.dev);

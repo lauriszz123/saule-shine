@@ -16,7 +16,11 @@ mod keymap;
 mod touchpad;
 mod vt;
 
-use minifb::{CursorStyle, Key};
+use std::time::Instant;
+
+use minifb::Key;
+
+use crate::pointer::Cursor;
 
 use super::backend::Backend;
 use display::Display;
@@ -50,14 +54,22 @@ pub(super) struct Console {
     display: Display,
     /// Dropped last: the terminal comes back once the screen is let go.
     _vt: Option<Vt>,
-    cursor: CursorStyle,
+    cursor: Cursor,
     cursor_visible: bool,
     /// The driver shows the cursor itself.
     hardware_cursor: bool,
     /// Where the cursor was last shown, and as what: a cursor drawn into the
     /// frames needs a new frame when either changes.
-    shown: Option<((i32, i32), CursorStyle)>,
+    shown: Option<((i32, i32), Cursor)>,
+    /// When the program was last told the pointer moved, and when it is
+    /// next to be, for motion held back (see `rest`).
+    motion_told: Instant,
+    motion_due: Option<Instant>,
 }
+
+/// How often at most a program resting is told the pointer moved, where
+/// the hardware cursor shows it moving in between.
+const MOTION_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
 impl Console {
     pub(super) fn open() -> Result<Console, String> {
@@ -69,10 +81,12 @@ impl Console {
             input,
             display,
             _vt: vt,
-            cursor: CursorStyle::Arrow,
+            cursor: Cursor::Arrow,
             cursor_visible: true,
             hardware_cursor: false,
             shown: None,
+            motion_told: Instant::now(),
+            motion_due: None,
         };
         console.upload_cursor();
         // The GPU only with the hardware cursor: a cursor drawn into the
@@ -93,6 +107,8 @@ impl Console {
                         description.unwrap_or_default()
                     ));
                     crate::gpu::children_draw_on_cpu();
+                    gpu.give_up();
+                    crate::gpu::give_back_memory();
                 }
                 Ok(gpu) => {
                     if let Some(dev) = gpu.device() {
@@ -206,6 +222,83 @@ impl Backend for Console {
         Ok(true)
     }
 
+    /// Wait for input, `timeout` at the longest: for a key, the pointer or
+    /// a touch from any device, or for an app of this display server
+    /// (`compositor`) to send something, a frame or a call. A display
+    /// server that is shown nothing new and has nothing to do sleeps, where
+    /// it went round at the screen's rate: about a fifth of the processor of
+    /// a netbook, all the time, to find out each sixtieth of a second that
+    /// nothing had happened.
+    ///
+    /// Not while something moves by itself (see `Input::moving`), and not
+    /// for longer than until the devices are looked for again.
+    ///
+    /// The pointer moving, and nothing else, is shown at once where the
+    /// screen's controller draws the pointer itself (the hardware cursor,
+    /// which `pump` moves), and the program is told of it at most every
+    /// [`MOTION_EVERY`]: a mouse reports up to a thousand times a second,
+    /// and the program went round its loop for each (in a display server,
+    /// with the window under the pointer told of each too): a tenth of a
+    /// netbook's processor for moving the mouse over nothing.
+    fn rest(&mut self, timeout: std::time::Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            if self.input.moving() {
+                return false;
+            }
+            let input = self.input.fds();
+            let watched = input.len();
+            let mut fds: Vec<libc::pollfd> = input
+                .into_iter()
+                .chain(crate::compositor::wait_fds())
+                .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+                .collect();
+            let mut wait = timeout.saturating_sub(started.elapsed()).min(self.input.next_scan());
+            // Motion swallowed: the program is told when its turn comes.
+            if let Some(due) = self.motion_due {
+                wait = wait.min(due.saturating_duration_since(Instant::now()));
+            }
+            // Whole milliseconds, rounded up: see `Client::rest`.
+            let millis = (wait.as_micros() as u64).div_ceil(1000).max(1);
+            // SAFETY: `fds` is a valid array of `fds.len()` pollfd structs,
+            // and the descriptors are this process's own, open while it runs.
+            let ready = unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis.min(i32::MAX as u64) as i32)
+            };
+            let happened = self.input.happened();
+            let at = self.pointer();
+            self.pump();
+            let now = Instant::now();
+            // The time is up, or something other than the pointer moving
+            // came (an app's frame or call is on the other descriptors).
+            let other = self.input.happened() != happened || fds[watched..].iter().any(|p| p.revents != 0);
+            let moved = self.pointer() != at;
+            let due = self.motion_due.is_some_and(|due| now >= due);
+            if ready <= 0 || other || due || !self.hardware_cursor || started.elapsed() >= timeout {
+                self.motion_due = None;
+                if moved || due {
+                    self.motion_told = now;
+                }
+                return true;
+            }
+            if !moved {
+                continue;
+            }
+            // Only the pointer moved: told now if it has not been for a
+            // while, else when it is next its turn.
+            if now.duration_since(self.motion_told) >= MOTION_EVERY {
+                self.motion_told = now;
+                return true;
+            }
+            self.motion_due.get_or_insert(self.motion_told + MOTION_EVERY);
+        }
+    }
+
+    /// The screen shows its last picture until it is given another.
+    fn keeps_frame(&self) -> bool {
+        true
+    }
+
     fn wants_present(&self) -> bool {
         let wanted = (!self.hardware_cursor && self.cursor_visible)
             .then(|| (self.pointer(), self.cursor));
@@ -251,7 +344,7 @@ impl Backend for Console {
 
     fn set_topmost(&mut self, _topmost: bool) {}
 
-    fn set_cursor(&mut self, cursor: CursorStyle) {
+    fn set_cursor(&mut self, cursor: Cursor) {
         if cursor != self.cursor {
             self.cursor = cursor;
             if self.hardware_cursor {

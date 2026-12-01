@@ -36,11 +36,19 @@ pub(crate) struct Mirror {
     /// meaningless (see [`Renderer::upload_frame`]): read as opaque, and
     /// made opaque when read back.
     pub(crate) opaque: bool,
-    /// Two textures over buffers an app shares with this process (see
+    /// Textures over the buffers an app shares with this process (see
     /// [`Renderer::show_shared_frame`]), and which of them holds the frame
     /// to show. While there are some, they are this surface's GPU copy.
-    pub(crate) shared: Option<([Texture; 2], usize)>,
+    pub(crate) shared: Option<(Vec<Texture>, usize)>,
+    /// What the surface's pixels are, as a number no other pixels of any
+    /// surface have had: what its copy in the atlas of pictures is kept
+    /// under (`gpu_blit_batched`). 0 until it is asked for, and again
+    /// whenever the pixels change.
+    pub(crate) version: u64,
 }
+
+/// The next number a surface's pixels are given (see `Mirror::version`).
+static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Mirror {
     /// The texture holding this surface's GPU copy.
@@ -199,6 +207,7 @@ impl Renderer {
             mirror.fresh = Fresh::Cpu;
             mirror.opaque = false;
             mirror.shared = None;
+            mirror.version = 0;
         }
     }
 
@@ -232,6 +241,7 @@ impl Renderer {
         if !fits {
             mirror.texture = Some(Texture::new(&dev, surface.w, surface.h)?);
             mirror.fresh = Fresh::Cpu;
+            mirror.version = 0;
         }
         if mirror.fresh == Fresh::Cpu {
             if !overwrite {
@@ -256,6 +266,7 @@ impl Renderer {
             };
             if let Some(mirror) = mirror {
                 mirror.fresh = Fresh::Gpu;
+                mirror.version = 0;
             }
         }
         if which == Which::Screen {
@@ -281,26 +292,44 @@ impl Renderer {
     pub(crate) fn show_shared_frame(
         &mut self,
         idx: usize,
-        buffers: Option<(&[gpu::dmabuf::DmaBuf; 2], usize, usize)>,
+        buffers: Option<(&[gpu::dmabuf::DmaBuf], usize, usize)>,
         index: usize,
     ) -> Result<(), String> {
         let gpu = self.gpu.as_mut().ok_or("not drawing on the GPU")?;
         let mirror = gpu.canvases.entry(idx).or_default();
         if let Some((buffers, w, h)) = buffers {
-            let first = gpu::dmabuf::import(&gpu.dev, &buffers[0], w, h)?;
-            let second = gpu::dmabuf::import(&gpu.dev, &buffers[1], w, h)?;
-            mirror.shared = Some(([first, second], 0));
+            let textures = buffers
+                .iter()
+                .map(|buffer| gpu::dmabuf::import(&gpu.dev, buffer, w, h))
+                .collect::<Result<Vec<_>, _>>()?;
+            if textures.is_empty() {
+                return Err("no shared buffers".into());
+            }
+            mirror.shared = Some((textures, 0));
             if gpu::tracing() {
                 eprintln!("shine: showing an app's {w}×{h} frames straight from its GPU buffers");
             }
         }
-        let Some((_, current)) = mirror.shared.as_mut() else {
+        let Some((textures, current)) = mirror.shared.as_mut() else {
             return Err("a shared frame before any shared buffers".into());
         };
-        *current = index.min(1);
+        *current = index.min(textures.len() - 1);
         mirror.fresh = Fresh::Gpu;
         mirror.opaque = true;
         Ok(())
+    }
+
+    /// What the GPU drawn on can do for apps that draw on theirs: whether
+    /// it takes in their buffers (`attachShared`), and its OpenGL version
+    /// (major, minor, and whether it is OpenGL ES). None with no GPU.
+    pub(crate) fn gpu_for_apps(&self) -> Option<(bool, u32, u32, bool)> {
+        let gpu = self.gpu.as_ref()?;
+        let version = glow::HasContext::version(&gpu.dev.gl);
+        #[cfg(target_os = "linux")]
+        let imports = gpu.dev.egl.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let imports = false;
+        Some((imports, version.major, version.minor, version.is_embedded))
     }
 
     /// Canvas `to` takes over the shared buffers canvas `from` showed its
@@ -363,6 +392,31 @@ impl Renderer {
         texture.upload_bytes(frame);
         mirror.fresh = Fresh::Gpu;
         mirror.opaque = true;
+        true
+    }
+
+    /// Replace a rectangle of image `idx`'s pixels with that part of a
+    /// window's frame (`upload_frame`): `bytes` are its rows, one after
+    /// another. The rest stays as the last frame left it. `false` when
+    /// there is no GPU, or the image is not a frame on it already.
+    pub(crate) fn upload_frame_rect(&mut self, idx: usize, bytes: &[u8], rect: (usize, usize, usize, usize)) -> bool {
+        if !self.on_gpu() || !self.is_opaque_frame(Which::Canvas(idx)) {
+            return false;
+        }
+        if self.sync_gpu(Which::Canvas(idx), false).is_err() {
+            return false;
+        }
+        let Some(mirror) = self.gpu.as_mut().and_then(|g| g.canvases.get_mut(&idx)) else {
+            return false;
+        };
+        if mirror.shared.is_some() {
+            return false;
+        }
+        let Some(texture) = mirror.texture.as_ref() else {
+            return false;
+        };
+        texture.upload_rect(bytes, rect);
+        mirror.fresh = Fresh::Gpu;
         true
     }
 
@@ -594,12 +648,35 @@ impl Renderer {
         // whole is worth keeping instead: all of it shows, or enough that
         // it is on its way into view (a card scrolling in, of which more
         // shows every frame) rather than a corner cut from something big.
-        let piece = (
+        //
+        // A shape drawn in pieces says which piece this is (`piece`: a
+        // corner of a card), and that is what is kept, all of it, however
+        // much the scissor then leaves to draw. Kept as what showed, the
+        // corner of a card half scrolled out of view was a new shape at
+        // every step of the scroll: worked out again, sent to the atlas
+        // again, and the chip waited for each time.
+        let asked = self.piece.and_then(|region| {
+            let cut = Rect {
+                x0: bx0,
+                y0: by0,
+                x1: bx0 + bw as f64,
+                y1: by0 + bh as f64,
+            }
+            .intersect(&region);
+            let whole_pixels = [cut.x0, cut.y0, cut.x1, cut.y1].iter().all(|v| v.fract() == 0.0);
+            (!cut.is_empty() && whole_pixels).then_some((
+                (cut.x0 - bx0) as usize,
+                (cut.y0 - by0) as usize,
+                (cut.x1 - bx0) as usize,
+                (cut.y1 - by0) as usize,
+            ))
+        });
+        let piece = asked.unwrap_or((
             (ax0 as f64 - bx0) as usize,
             (ay0 as f64 - by0) as usize,
             (ax1 as f64 - bx0) as usize,
             (ay1 as f64 - by0) as usize,
-        );
+        ));
         let fits = bw <= LONGEST && bh <= LONGEST;
         let shows = (piece.2 - piece.0) * (piece.3 - piece.1);
         let keep_whole = fits && (whole || shows * 16 >= bw * bh);
@@ -1043,6 +1120,12 @@ impl Renderer {
         if x0 >= x1 || y0 >= y1 {
             return true;
         }
+        if square
+            && let Some(drawn) =
+                self.gpu_blit_batched(idx, sub, xform, paint, gpu::Clip { x0, y0, x1, y1 })
+        {
+            return drawn;
+        }
 
         let source = Which::Canvas(idx);
         let target = self.which_target();
@@ -1073,6 +1156,122 @@ impl Renderer {
             self.touched_gpu(target);
         }
         drawn
+    }
+}
+
+impl Renderer {
+    /// Draw a small picture, square to the target, as a square in the batch
+    /// with the shapes around it, reading a copy of it kept in the atlas of
+    /// pictures: what [`Renderer::gpu_blit`] tries first. `area` is the
+    /// target's pixels it covers, worked out as the CPU works them out.
+    /// `None` when it is not one to draw so, and is drawn by itself.
+    ///
+    /// Drawn by itself, a picture is a draw of its own, the batch before it
+    /// drawn first, and the chip's state set for it: on Intel's third
+    /// generation a fifth of a millisecond of the processor's each, and a
+    /// window manager draws dozens (the Dock's icons, the bar's, each
+    /// window's shadow in nine pieces) on every frame.
+    ///
+    /// Only where the atlas gives the CPU's pixels: in the alpha mode, with
+    /// no rounded corners, of a picture no larger than [`LARGEST`] a side
+    /// that is not a window's frame; and along each axis at its own size on
+    /// whole pixels, or from one row or column of it stretched, or smoothly
+    /// across the whole of it (the atlas repeats its edge for the filter,
+    /// as the CPU keeps to it).
+    fn gpu_blit_batched(
+        &mut self,
+        idx: usize,
+        sub: Rect,
+        xform: &Transform,
+        paint: &Paint,
+        area: gpu::Clip,
+    ) -> Option<bool> {
+        /// The longest side of a picture kept in the atlas.
+        const LARGEST: usize = 256;
+        /// Marks a picture's key among the atlas's.
+        const PICTURE: char = '\u{4}';
+
+        if paint.blend != raster::BlendMode::Alpha || paint.corner_radius > 0.0 {
+            return None;
+        }
+        if xform.a <= 0.0 || xform.d <= 0.0 {
+            return None;
+        }
+        if !gpu::batches_pictures(&self.gpu.as_ref()?.dev) {
+            return None;
+        }
+        let source = Which::Canvas(idx);
+        if self.is_opaque_frame(source) || self.gpu.as_ref()?.canvases.get(&idx).is_some_and(|m| m.shared.is_some()) {
+            return None;
+        }
+        let (sw, sh) = self.canvases[idx].value.as_ref().map(|s| (s.w, s.h))?;
+        if sw > LARGEST || sh > LARGEST || sw == 0 || sh == 0 {
+            return None;
+        }
+        let (rw, rh) = (sub.x1 - sub.x0, sub.y1 - sub.y0);
+        // Where along one axis each pixel of `area` reads the picture, as
+        // the texel at the area's edge and the step a pixel; `None` when
+        // the atlas would not give the CPU's pixels along it.
+        let axis = |scale: f64, offset: f64, from: f64, extent: f64, whole: bool, edge: usize| -> Option<(f64, f64)> {
+            if extent == 1.0 {
+                // One row or column, stretched: its middle, everywhere.
+                return Some((from + 0.5, 0.0));
+            }
+            let own_size = (scale - 1.0).abs() < 1e-9 && offset.fract() == 0.0 && from.fract() == 0.0;
+            if own_size || (whole && paint.linear_filter) {
+                return Some((from + inv_at(scale, offset, edge), 1.0 / scale));
+            }
+            None
+        };
+        // The picture's own coordinate at a target edge `p`: the inverse.
+        fn inv_at(scale: f64, offset: f64, p: usize) -> f64 {
+            (p as f64 - offset) / scale
+        }
+        let whole_x = sub.x0 == 0.0 && rw == sw as f64;
+        let whole_y = sub.y0 == 0.0 && rh == sh as f64;
+        let (u, du) = axis(xform.a, xform.tx, sub.x0, rw, whole_x, area.x0)?;
+        let (v, dv) = axis(xform.d, xform.ty, sub.y0, rh, whole_y, area.y0)?;
+
+        // Its pixels as they are now, which may be the GPU's.
+        self.sync_cpu(source);
+        let dev = Rc::clone(&self.gpu.as_ref()?.dev);
+        let version = {
+            let mirror = self.gpu.as_mut()?.canvases.entry(idx).or_default();
+            if mirror.version == 0 {
+                mirror.version = NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            mirror.version
+        };
+        let key = (version, PICTURE);
+        let corner = match gpu::kept_picture(&dev, key) {
+            Some(corner) => corner,
+            None => {
+                let surface = self.canvases[idx].value.as_ref()?;
+                gpu::keep_picture(&dev, key, gpu::bytes_of(&surface.buf[..sw * sh]), sw, sh)?
+            }
+        };
+
+        let target = self.which_target();
+        self.prepare_target(target);
+        if self.sync_gpu(target, false).is_err() {
+            return None;
+        }
+        let texture = self.texture(target)?;
+        let (cx, cy) = (corner.0 as f64, corner.1 as f64);
+        let drawn = gpu::picture(
+            texture,
+            area,
+            paint.color,
+            (cx + u) as f32,
+            (cy + v) as f32,
+            du as f32,
+            dv as f32,
+        );
+        if !drawn {
+            return None;
+        }
+        self.touched_gpu(target);
+        Some(true)
     }
 }
 

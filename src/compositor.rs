@@ -188,15 +188,19 @@ struct Win {
     events: ObjectId,
     title: String,
     pid: Option<u32>,
+    /// What app the window is, where the app said (`setApp`): for one
+    /// process showing other programs' windows (a Wayland bridge), each
+    /// window its own program's. Empty where it did not say.
+    app: String,
     /// The size the app draws at, from its last `attach`.
     frame: Option<Frame>,
     /// The latest frame, as the image `Compositor.image` hands out — one
     /// object, kept, so every call returns the same image.
     image: Option<(SObject<Image>, i64, i64)>,
-    /// Two GPU buffers the app shared for its frames (`attachShared`), and
+    /// The GPU buffers the app shared for its frames (`attachShared`), and
     /// their size, until the next frame takes them into the renderer.
     #[cfg(target_os = "linux")]
-    shared: Option<([crate::gpu::dmabuf::DmaBuf; 2], i64, i64)>,
+    shared: Option<(Vec<crate::gpu::dmabuf::DmaBuf>, i64, i64)>,
     /// The size of the buffers last shared: what a shared frame is.
     shared_size: (i64, i64),
 }
@@ -218,6 +222,18 @@ fn with_server<R>(f: impl FnOnce(&mut Server) -> Result<R, String>) -> Result<R,
     SERVER.with(|s| match s.borrow_mut().as_mut() {
         Some(server) => f(server),
         None => Err("the compositor is not started — call Compositor.start() first".into()),
+    })
+}
+
+/// What the display server can be woken by: its socket, which apps
+/// connect to, and each app's connection. None while it is not started.
+#[cfg(unix)]
+pub(crate) fn wait_fds() -> Vec<std::os::fd::RawFd> {
+    SERVER.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|srv| srv.looper.as_ref().map(|looper| looper.raw_fds()))
+            .unwrap_or_default()
     })
 }
 
@@ -298,7 +314,7 @@ impl Apps {
                 let from = g.canvas_index(before, "Compositor")?;
                 g.move_shared_frames(from, idx);
             }
-            let buffers = buffers.as_ref().map(|(b, w, h)| (b, *w as usize, *h as usize));
+            let buffers = buffers.as_ref().map(|(b, w, h)| (b.as_slice(), *w as usize, *h as usize));
             g.show_shared_frame(idx, buffers, index)
         })??;
         with_server(|s| {
@@ -308,21 +324,41 @@ impl Apps {
     }
 
     /// Make the app's latest frame the window's image.
-    fn commit(from: ConnId, id: i64) -> Result<(), String> {
-        // Read the frame and what image there is, then let go of the server
-        // before calling into the renderer.
-        let (pixels, w, h, image) = with_server(|s| {
+    /// Show the frame in the window's shared memory: all of it, or only
+    /// the rectangle `part` (x, y, w, h) where that is all that changed.
+    fn commit(from: ConnId, id: i64, part: Option<(i64, i64, i64, i64)>) -> Result<(), String> {
+        // Read the frame (the part of it that changed) and what image there
+        // is, then let go of the server before calling into the renderer.
+        let (pixels, w, h, image, part) = with_server(|s| {
             let win = Apps::owned(s, from, id)?;
             let frame = win.frame.as_ref().ok_or("a frame committed before any attach")?;
-            Ok((
-                frame.mem.as_slice().to_vec(),
-                frame.w,
-                frame.h,
-                win.image.clone(),
-            ))
+            let (fw, fh) = (frame.w, frame.h);
+            // Only a part of an image there is already, of this size.
+            let part = part
+                .filter(|_| matches!(&win.image, Some((_, iw, ih)) if (*iw, *ih) == (fw, fh)))
+                .filter(|&(x, y, w, h)| x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= fw && y + h <= fh)
+                .filter(|&(_, _, w, h)| w * h < fw * fh)
+                .map(|(x, y, w, h)| (x as usize, y as usize, w as usize, h as usize));
+            let all = frame.mem.as_slice();
+            let pixels = match part {
+                Some((x, y, w, h)) => {
+                    let stride = fw as usize * BYTES_PER_PIXEL;
+                    let mut rows = Vec::with_capacity(w * h * BYTES_PER_PIXEL);
+                    for row in y..y + h {
+                        let at = row * stride + x * BYTES_PER_PIXEL;
+                        rows.extend_from_slice(&all[at..at + w * BYTES_PER_PIXEL]);
+                    }
+                    rows
+                }
+                None => all.to_vec(),
+            };
+            Ok((pixels, fw, fh, win.image.clone(), part))
         })?;
         let handle = Apps::image_for(id, image, w, h)?;
-        state::draw(|g| g.upload_opaque(handle, &pixels))??;
+        match part {
+            Some(rect) => state::draw(|g| g.upload_opaque_rect(handle, &pixels, rect))??,
+            None => state::draw(|g| g.upload_opaque(handle, &pixels))??,
+        }
         with_server(|s| {
             s.happened.push(Happened::Frame(id));
             Ok(())
@@ -370,6 +406,7 @@ impl Handler for Apps {
                             events,
                             title: title.clone(),
                             pid,
+                            app: String::new(),
                             frame: None,
                             image: None,
                             #[cfg(target_os = "linux")]
@@ -404,7 +441,12 @@ impl Handler for Apps {
             }
             "commit" => {
                 let id = int(args.first().ok_or("commit(id)")?)?;
-                Apps::commit(from, id)?;
+                // `commit(id, x, y, w, h)`: only that part changed.
+                let part = match args.get(1..5) {
+                    Some([x, y, w, h]) => Some((int(x)?, int(y)?, int(w)?, int(h)?)),
+                    _ => None,
+                };
+                Apps::commit(from, id, part)?;
                 Ok(Vec::new())
             }
             // An app drawing on the GPU shares two buffers for its frames
@@ -418,12 +460,14 @@ impl Handler for Apps {
                 if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
                     return Err(format!("attachShared: a {w}×{h} frame"));
                 }
+                // As many as the app draws in turn: a Shine app two, a
+                // Wayland app (through a bridge) as many as it made.
                 let mut buffers = Vec::with_capacity(2);
-                for _ in 0..2 {
-                    let (Some(Wire::Fd(fd)), Some(fourcc), Some(stride), Some(offset), Some(modifier)) =
-                        (args.next(), args.next(), args.next(), args.next(), args.next())
+                while let Some(first) = args.next() {
+                    let (Wire::Fd(fd), Some(fourcc), Some(stride), Some(offset), Some(modifier)) =
+                        (first, args.next(), args.next(), args.next(), args.next())
                     else {
-                        return Err("attachShared(id, w, h, [fd, fourcc, stride, offset, modifier] × 2)".into());
+                        return Err("attachShared(id, w, h, [fd, fourcc, stride, offset, modifier] × 1 to 8)".into());
                     };
                     buffers.push(crate::gpu::dmabuf::DmaBuf {
                         fd,
@@ -433,11 +477,12 @@ impl Handler for Apps {
                         modifier: int(&modifier)? as u64,
                     });
                 }
-                let second = buffers.pop().expect("two read");
-                let first = buffers.pop().expect("two read");
+                if buffers.is_empty() || buffers.len() > 8 {
+                    return Err(format!("attachShared: {} buffers", buffers.len()));
+                }
                 with_server(|s| {
                     let win = Apps::owned(s, from, id)?;
-                    win.shared = Some(([first, second], w, h));
+                    win.shared = Some((buffers, w, h));
                     win.shared_size = (w, h);
                     Ok(Vec::new())
                 })
@@ -451,6 +496,14 @@ impl Handler for Apps {
                 };
                 Apps::commit_shared(from, int(id)?, int(index)? as usize, size)?;
                 Ok(Vec::new())
+            }
+            // What the GPU here can do for an app drawing on its own:
+            // whether it takes its buffers (`attachShared`), and its OpenGL
+            // version, OpenGL ES or not. All false and 0 with no GPU.
+            "gpu" => {
+                let (imports, major, minor, es) =
+                    state::draw(|g| g.gpu_for_apps())?.unwrap_or((false, 0, 0, false));
+                Ok(vec![Wire::Bool(imports), Wire::Int(major.into()), Wire::Int(minor.into()), Wire::Bool(es)])
             }
             // One clipboard for every app: the server's own, which is the
             // desktop's where the server is a window on one.
@@ -476,6 +529,17 @@ impl Handler for Apps {
                     } else {
                         s.happened.push(Happened::Cursor(id, text));
                     }
+                    Ok(Vec::new())
+                })
+            }
+            "setApp" => {
+                let [id, Wire::Str(app)] = args.as_slice() else {
+                    return Err("setApp(id, app)".into());
+                };
+                let id = int(id)?;
+                let app = app.clone();
+                with_server(|s| {
+                    Apps::owned(s, from, id)?.app = app;
                     Ok(Vec::new())
                 })
             }
@@ -614,6 +678,14 @@ fn compositor_title(id: i64) -> Result<Option<String>, String> {
     with_server(|s| Ok(s.windows.get(&id).map(|w| w.title.clone())))
 }
 
+/// `Compositor.app(id)` — what app the window says it is (`setApp`), "" where
+/// it said nothing: a window a Wayland bridge shows for another program
+/// says which.
+#[saule_export(class = "Compositor", name = "app")]
+fn compositor_app(id: i64) -> Result<String, String> {
+    with_server(|s| Ok(s.windows.get(&id).map(|w| w.app.clone()).unwrap_or_default()))
+}
+
 /// `Compositor.pid(id)` — the process id of the window's app, as the system
 /// reports it.
 #[saule_export(class = "Compositor", name = "pid")]
@@ -653,6 +725,29 @@ fn compositor_configure(id: i64, width: i64, height: i64) -> Result<(), String> 
 #[saule_export(class = "Compositor", name = "sendScale")]
 fn compositor_send_scale(id: i64, scale: f64) -> Result<(), String> {
     tell(id, "scale", vec![Wire::Float(scale)])
+}
+
+/// `Compositor.sendInputTiming(id, repeatDelay, repeatInterval, doubleClick)`
+/// — how the window's app is to time held keys and double clicks, in
+/// seconds: the server's own (`Keyboard.getKeyRepeatTiming`,
+/// `Mouse.getDoubleClickTime`), so that every window repeats and counts
+/// clicks alike.
+#[saule_export(class = "Compositor", name = "sendInputTiming")]
+fn compositor_send_input_timing(
+    id: i64,
+    repeat_delay: f64,
+    repeat_interval: f64,
+    double_click: f64,
+) -> Result<(), String> {
+    tell(
+        id,
+        "timing",
+        vec![
+            Wire::Float(repeat_delay),
+            Wire::Float(repeat_interval),
+            Wire::Float(double_click),
+        ],
+    )
 }
 
 /// `Compositor.sendKey(id, key, down, shift, ctrl, alt)` — a key pressed or

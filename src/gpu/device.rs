@@ -17,7 +17,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::atlas::Atlas;
 use super::program::{
-    BlitKey, BlitProgram, FillBatchProgram, TextKey, GlyphProgram, GlyphSampling,
+    BatchKey, BlitKey, BlitProgram, FillBatchProgram, TextKey, GlyphProgram, GlyphSampling,
     PresentProgram, ShapeKey, ShapeProgram, Variants,
 };
 
@@ -29,7 +29,7 @@ pub(crate) struct Device {
     blit_programs: Variants<BlitKey, BlitProgram>,
     shape_programs: Variants<ShapeKey, ShapeProgram>,
     glyph_programs: Variants<TextKey, GlyphProgram>,
-    pub(crate) fill_batch: FillBatchProgram,
+    fill_batches: Variants<BatchKey, FillBatchProgram>,
     /// OpenGL ES, not desktop OpenGL: which header the shaders get.
     es: bool,
     /// Shapes gathered to be drawn together (see `gpu::batch`).
@@ -39,6 +39,9 @@ pub(crate) struct Device {
     /// The coverage of shapes drawn before, kept the same way: a UI draws
     /// the same buttons and cards every frame (see `render::mirror`).
     pub(crate) shapes: RefCell<Atlas>,
+    /// Small pictures drawn before, in colour, so that drawing one is a
+    /// square in the batch (see `Renderer::gpu_blit_batched`).
+    pub(crate) pictures: RefCell<Atlas>,
     /// Vertices made per draw (a line of glyphs) go up through this.
     pub(crate) stream: glow::Buffer,
     /// Which corners make the two triangles of each square of a batch
@@ -67,15 +70,18 @@ pub(crate) struct Device {
     /// The window drawn on; none for a device that only draws into
     /// textures (the tests').
     surface: Option<Surface<WindowSurface>>,
-    _display: Display,
+    display: Display,
     /// "OpenGL ES 3.1 Mesa … · D3D12 (AMD Radeon RX 6700 XT)".
     pub(crate) description: String,
 }
 
 /// The plainest variant of each shader: an image as it is, a rectangle in
 /// one colour, text at a whole-pixel place, all blended over what is there.
+/// The batch shader every device is tried with: alpha blending, smooth.
+const PLAIN_BATCH: BatchKey = BatchKey { mode: 0, hard: false, pictures: false };
+
 const PLAIN_BLIT: BlitKey =
-    BlitKey { mode: 0, check_inside: false, rounded: false, nearest: false, opaque: false };
+    BlitKey { mode: 0, check_inside: false, rounded: false, nearest: false, opaque: false, simple: false };
 const PLAIN_SHAPE: ShapeKey = ShapeKey { mode: 0, from_mask: false, hard: false, gradient: 0 };
 const PLAIN_GLYPH: TextKey = TextKey { mode: 0, sampling: GlyphSampling::Exact };
 
@@ -271,6 +277,13 @@ impl Device {
     /// The tests use it too, to compare the GPU's pixels with the CPU's.
     #[cfg(target_os = "linux")]
     pub(crate) fn headless() -> Result<Device, String> {
+        // The system's own Mesa for its chips, where it keeps one apart
+        // (`SHINE_GL_DIR`).
+        super::libraries::with_own(Device::headless_start)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn headless_start() -> Result<Device, String> {
         use glutin::api::egl;
         use glutin::config::ConfigSurfaceTypes;
 
@@ -330,6 +343,12 @@ impl Device {
         self.blit_programs.get(key, || unsafe { BlitProgram::new(&self.gl, self.es, key) })
     }
 
+    /// The batch shader for `key`, likewise.
+    pub(crate) fn fill_batch_program(&self, key: BatchKey) -> Option<std::rc::Rc<FillBatchProgram>> {
+        // SAFETY: as above.
+        self.fill_batches.get(key, || unsafe { FillBatchProgram::new(&self.gl, self.es, key) })
+    }
+
     /// The shape shader for `key`, likewise.
     pub(crate) fn shape_program(&self, key: ShapeKey) -> Option<std::rc::Rc<ShapeProgram>> {
         // SAFETY: as above.
@@ -375,7 +394,7 @@ impl Device {
             let blit = BlitProgram::new(&gl, es, PLAIN_BLIT);
             let shape = ShapeProgram::new(&gl, es, PLAIN_SHAPE);
             let glyph = GlyphProgram::new(&gl, es, PLAIN_GLYPH);
-            let fill_batch = FillBatchProgram::new(&gl, es);
+            let fill_batch = FillBatchProgram::new(&gl, es, PLAIN_BATCH);
             let failed: Vec<String> = [
                 ("present", present.as_ref().err()),
                 ("blit", blit.as_ref().err()),
@@ -398,6 +417,8 @@ impl Device {
             let blit_programs = Variants::new();
             let shape_programs = Variants::new();
             let glyph_programs = Variants::new();
+            let fill_batches = Variants::new();
+            fill_batches.get(PLAIN_BATCH, || Ok(fill_batch));
             blit_programs.get(PLAIN_BLIT, || blit);
             shape_programs.get(PLAIN_SHAPE, || shape);
             glyph_programs.get(PLAIN_GLYPH, || glyph);
@@ -410,6 +431,7 @@ impl Device {
             };
             let atlas = RefCell::new(Atlas::new(&gl)?);
             let shapes = RefCell::new(Atlas::new(&gl)?);
+            let pictures = RefCell::new(Atlas::of_colour(&gl)?);
             let stream = gl.create_buffer().map_err(|e| format!("GL buffer: {e}"))?;
             let squares = gl.create_buffer().map_err(|e| format!("GL buffer: {e}"))?;
             let corners: Vec<u16> = (0..super::batch::MOST as u16)
@@ -434,11 +456,12 @@ impl Device {
                 blit_programs,
                 shape_programs,
                 glyph_programs,
-                fill_batch,
+                fill_batches,
                 es,
                 batch: Default::default(),
                 atlas,
                 shapes,
+                pictures,
                 stream,
                 squares,
                 #[cfg(target_os = "linux")]
@@ -449,7 +472,7 @@ impl Device {
                 surface_size: Cell::new(size),
                 context,
                 surface,
-                _display: display,
+                display,
                 description,
             })
         }
@@ -512,6 +535,40 @@ impl Device {
     }
 }
 
+impl Device {
+    /// The EGL display this device draws through: for [`end_display`],
+    /// once the device is gone.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn display(&self) -> Display {
+        self.display.clone()
+    }
+}
+
+/// End `display` (`eglTerminate`), and the driver's state with it. glutin
+/// never does (an EGL display is shared by everything in the process that
+/// asks for the same one), so a GPU tried and refused would keep Mesa's
+/// whole driver for the life of the program (its software renderer's
+/// memory among it: freed only once this has run, and handed back to the
+/// system by `gpu::give_back_memory`).
+///
+/// # Safety
+///
+/// Nothing may use the display afterwards: no device, context or surface
+/// made on it, and no other display for the same device.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn end_display(display: Display) {
+    #[allow(irrefutable_let_patterns)]
+    if let Display::Egl(display) = display {
+        // SAFETY: the caller's. A context still current on this thread is
+        // only marked for destruction, and the display with it: EGL frees
+        // neither until the thread lets go of it, which it never would.
+        unsafe {
+            display.egl().ReleaseThread();
+            display.terminate();
+        }
+    }
+}
+
 impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: the objects were made on this context, still current.
@@ -527,10 +584,13 @@ impl Drop for Device {
             for program in self.glyph_programs.programs() {
                 self.gl.delete_program(program.program);
             }
-            self.gl.delete_program(self.fill_batch.program);
+            for program in self.fill_batches.programs() {
+                self.gl.delete_program(program.program);
+            }
             self.gl.delete_buffer(self.stream);
             self.gl.delete_buffer(self.squares);
             self.atlas.borrow().delete(&self.gl);
+            self.pictures.borrow().delete(&self.gl);
             self.shapes.borrow().delete(&self.gl);
             if let Some((mask, _, _)) = self.mask.take() {
                 self.gl.delete_texture(mask);

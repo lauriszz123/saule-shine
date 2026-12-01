@@ -30,6 +30,9 @@ pub(crate) type GlyphKey = (u64, char);
 pub(crate) struct Atlas {
     pub(crate) texture: glow::Texture,
     pub(crate) size: usize,
+    /// Four bytes a texel, colour and alpha (pictures: see
+    /// `Renderer::gpu_blit_batched`), and not one, coverage.
+    colour: bool,
     /// The largest it may grow to: [`LARGEST`], or less on a chip whose
     /// textures stop short of that.
     largest: usize,
@@ -39,22 +42,82 @@ pub(crate) struct Atlas {
     shelf_y: usize,
     shelf_x: usize,
     shelf_h: usize,
+    /// What has been given a place and not yet sent to the texture: each
+    /// cell's corner, its size and its texels. See [`Atlas::commit`].
+    waiting: Vec<(usize, usize, usize, usize, Vec<u8>)>,
 }
 
 impl Atlas {
+    /// An atlas of coverage, one byte a texel: glyphs and shapes.
     pub(crate) fn new(gl: &glow::Context) -> Result<Atlas, String> {
-        let texture = make_texture(gl, START)?;
+        Atlas::made(gl, false)
+    }
+
+    /// An atlas of pictures, four bytes a texel as a texture holds them.
+    /// The border round each is its own edge, repeated, not nothing: a
+    /// picture drawn larger or smaller is filtered, and at its edge the
+    /// filter has to find the edge, as the CPU's sampler, which keeps to
+    /// the picture, does.
+    pub(crate) fn of_colour(gl: &glow::Context) -> Result<Atlas, String> {
+        Atlas::made(gl, true)
+    }
+
+    fn made(gl: &glow::Context, colour: bool) -> Result<Atlas, String> {
+        let texture = make_texture(gl, START, colour)?;
         // SAFETY: a GL call on the current context.
         let limit = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
         Ok(Atlas {
             texture,
             size: START,
+            colour,
             largest: usize::try_from(limit).map_or(START, |limit| limit.clamp(START, LARGEST)),
             places: HashMap::new(),
             shelf_y: 0,
             shelf_x: 0,
             shelf_h: 0,
+            waiting: Vec::new(),
         })
+    }
+
+    /// Send what has been placed since the last time to the texture:
+    /// called by whoever is about to draw from it.
+    ///
+    /// Not as each is placed. Writing into a texture the chip is still
+    /// drawing from waits for the chip to finish, on a driver that has no
+    /// other way to do it (Mesa's for Intel's third generation), and a
+    /// frame that brought five new shapes stopped five times, thirty
+    /// milliseconds and more each on a GMA 3150, in the middle of being
+    /// drawn. Sent together they are one such wait at the most, and none
+    /// when nothing has drawn from the atlas since the frame before was
+    /// finished, which is the usual case: what a frame draws waits in the
+    /// batch, and is sent after its shapes are.
+    pub(crate) fn commit(&mut self, gl: &glow::Context) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        // SAFETY: GL calls on the current context; each region is inside
+        // the texture (`fits` checked it as it was placed).
+        unsafe {
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let format = if self.colour { glow::RGBA } else { super::one_channel(gl).1 };
+            for (x, y, cw, ch, texels) in self.waiting.drain(..) {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    x as i32,
+                    y as i32,
+                    cw as i32,
+                    ch as i32,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&texels)),
+                );
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.active_texture(glow::TEXTURE0);
+        }
     }
 
     pub(crate) fn delete(&self, gl: &glow::Context) {
@@ -90,7 +153,7 @@ impl Atlas {
         if !self.fits(cw, ch) {
             // Bigger if it can be, else the same size, empty.
             let size = if self.size < self.largest { self.size * 2 } else { self.size };
-            let texture = make_texture(gl, size).ok()?;
+            let texture = make_texture(gl, size, self.colour).ok()?;
             self.delete(gl);
             self.texture = texture;
             self.size = size;
@@ -98,6 +161,8 @@ impl Atlas {
             self.shelf_y = 0;
             self.shelf_x = 0;
             self.shelf_h = 0;
+            // What waited was for the texture that has just gone.
+            self.waiting.clear();
             emptied = true;
             if !self.fits(cw, ch) {
                 return self.place(gl, key, mask, w, h).map(|(at, _)| (at, true));
@@ -112,33 +177,32 @@ impl Atlas {
         self.shelf_x += cw;
         self.shelf_h = self.shelf_h.max(ch);
 
-        // The glyph with its border, zeroes all round.
-        let mut padded = vec![0u8; cw * ch];
-        for row in 0..h {
-            let from = &mask[row * w..row * w + w];
-            let at = (row + BORDER) * cw + BORDER;
-            padded[at..at + w].copy_from_slice(from);
+        // The glyph with its border, zeroes all round; a picture with its
+        // edge repeated out into it.
+        let texel = if self.colour { 4 } else { 1 };
+        let mut padded = vec![0u8; cw * ch * texel];
+        for row in 0..ch {
+            let from_row = if self.colour {
+                row.clamp(BORDER, BORDER + h - 1) - BORDER
+            } else {
+                row.wrapping_sub(BORDER)
+            };
+            if from_row >= h {
+                continue;
+            }
+            let from = &mask[from_row * w * texel..(from_row + 1) * w * texel];
+            let at = row * cw * texel;
+            padded[at + BORDER * texel..at + (BORDER + w) * texel].copy_from_slice(from);
+            if self.colour {
+                let (first, last) = (&from[..texel], &from[(w - 1) * texel..]);
+                for column in 0..BORDER {
+                    padded[at + column * texel..at + (column + 1) * texel].copy_from_slice(first);
+                    let right = at + (BORDER + w + column) * texel;
+                    padded[right..right + texel].copy_from_slice(last);
+                }
+            }
         }
-        // SAFETY: GL calls on the current context; the region is inside the
-        // texture (`fits` checked it).
-        unsafe {
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                corner.0 as i32,
-                corner.1 as i32,
-                cw as i32,
-                ch as i32,
-                super::one_channel(gl).1,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&padded)),
-            );
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            gl.active_texture(glow::TEXTURE0);
-        }
+        self.waiting.push((corner.0, corner.1, cw, ch, padded));
         let at = (corner.0 + BORDER, corner.1 + BORDER);
         self.places.insert(key, at);
         Some((at, emptied))
@@ -164,7 +228,7 @@ impl Atlas {
     }
 }
 
-fn make_texture(gl: &glow::Context, size: usize) -> Result<glow::Texture, String> {
+fn make_texture(gl: &glow::Context, size: usize, colour: bool) -> Result<glow::Texture, String> {
     // SAFETY: GL calls on the current context.
     unsafe {
         let texture = gl.create_texture().map_err(|e| format!("GL texture: {e}"))?;
@@ -179,9 +243,13 @@ fn make_texture(gl: &glow::Context, size: usize) -> Result<glow::Texture, String
             gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
         }
         // Zeroed, so the borders between glyphs read as nothing.
-        let zeros = vec![0u8; size * size];
+        let zeros = vec![0u8; size * size * if colour { 4 } else { 1 }];
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-        let (internal, format) = super::one_channel(gl);
+        let (internal, format) = if colour {
+            (glow::RGBA as i32, glow::RGBA)
+        } else {
+            super::one_channel(gl)
+        };
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
@@ -193,7 +261,9 @@ fn make_texture(gl: &glow::Context, size: usize) -> Result<glow::Texture, String
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(Some(&zeros)),
         );
-        super::spread_red(gl);
+        if !colour {
+            super::spread_red(gl);
+        }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         gl.active_texture(glow::TEXTURE0);
         Ok(texture)

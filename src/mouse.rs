@@ -10,6 +10,38 @@ use saule_sdk::saule_export;
 
 use crate::state;
 
+thread_local! {
+    /// The longest two presses can be apart and be a double click, in
+    /// seconds (`Mouse.setDoubleClickTime`).
+    static DOUBLE_CLICK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.4) };
+}
+
+/// The longest two presses can be apart and be a double click, in seconds.
+pub(crate) fn double_click_time() -> f64 {
+    DOUBLE_CLICK.with(|time| time.get())
+}
+
+/// Use `seconds` as the double-click time from now on, kept to 0.15–1.5.
+pub(crate) fn set_double_click_time(seconds: f64) {
+    if seconds.is_finite() {
+        DOUBLE_CLICK.with(|time| time.set(seconds.clamp(0.15, 1.5)));
+    }
+}
+
+/// `Mouse.setDoubleClickTime(seconds)` — the longest two presses of a
+/// button can be apart and be a double click (0.4 until set), for
+/// `mouseDoubleClicked` and for whatever counts clicks itself.
+#[saule_export(class = "Mouse", name = "setDoubleClickTime")]
+pub(crate) fn mouse_set_double_click_time(seconds: f64) {
+    set_double_click_time(seconds);
+}
+
+/// `Mouse.getDoubleClickTime()` — the double-click time in use, in seconds.
+#[saule_export(class = "Mouse", name = "getDoubleClickTime")]
+pub(crate) fn mouse_get_double_click_time() -> f64 {
+    double_click_time()
+}
+
 #[saule_export(class = "Mouse", name = "getPos")]
 pub(crate) fn mouse_get_pos() -> Result<(f64, f64), String> {
     state::with(|e| e.mouse_pos())

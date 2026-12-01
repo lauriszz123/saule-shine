@@ -18,7 +18,9 @@
 //! from inside its event pump, and the console backend calls it the same way
 //! from its own — so a key tapped between two polls still reports its press.
 
-use minifb::{CursorStyle, Key};
+use minifb::Key;
+
+use crate::pointer::Cursor;
 
 pub(crate) trait Backend {
     /// `false` once the window has been closed.
@@ -81,6 +83,16 @@ pub(crate) trait Backend {
         false
     }
 
+    /// What was last shown stays shown, however long nothing new is: a
+    /// display server keeps an app's last frame, and a screen its last
+    /// picture. Where it does not (a desktop's window system may drop a
+    /// window's contents), an unchanged frame is sent again now and then
+    /// (`FORCE_BLIT_EVERY`); where it does, that would be a whole frame
+    /// for nothing, twice a second, for every window left open.
+    fn keeps_frame(&self) -> bool {
+        false
+    }
+
     /// Every key held right now.
     fn keys_down(&self) -> Vec<Key>;
 
@@ -111,7 +123,7 @@ pub(crate) trait Backend {
 
     fn set_topmost(&mut self, topmost: bool);
 
-    fn set_cursor(&mut self, cursor: CursorStyle);
+    fn set_cursor(&mut self, cursor: Cursor);
 
     fn set_cursor_visible(&mut self, visible: bool);
 

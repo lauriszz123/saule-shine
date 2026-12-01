@@ -35,8 +35,11 @@
 mod atlas;
 pub(crate) mod batch;
 mod device;
+pub(crate) use device::bytes_of;
 #[cfg(target_os = "linux")]
 pub(crate) mod dmabuf;
+#[cfg(target_os = "linux")]
+pub(crate) mod libraries;
 mod present;
 mod program;
 pub(crate) mod shader;
@@ -48,6 +51,8 @@ use glow::HasContext;
 
 pub(crate) use atlas::GlyphKey;
 pub(crate) use device::Device;
+#[cfg(target_os = "linux")]
+pub(crate) use device::end_display;
 pub(crate) use present::{show, Presenter};
 pub(crate) use texture::Texture;
 
@@ -130,6 +135,21 @@ const OLD_INTEL: [u16; 21] = [
     0x29b2, 0x29c2, 0x29d2, 0xa001, 0xa011, 0x2776, 0x27a6, 0x2782, 0x2792, 0xa002,
 ];
 
+/// Whether small pictures are drawn among the shapes of a batch, from the
+/// atlas of pictures (`Renderer::gpu_blit_batched`), or each in a draw of
+/// its own. Not on Intel's third generation (Mesa's `i915`): there a
+/// picture drawn so for the first time into a canvas (a window manager's
+/// Dock, as it slides in) came out black, and stayed black wherever it was
+/// drawn after, which nothing on another chip has shown. `SHINE_GPU_PICTURES`
+/// `0` or `1` says which, on any chip.
+pub(crate) fn batches_pictures(dev: &Device) -> bool {
+    match std::env::var("SHINE_GPU_PICTURES").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => !dev.description.contains(" i915 "),
+    }
+}
+
 /// Whether a chip with these PCI ids is one of [`OLD_INTEL`].
 pub(crate) fn old_intel(vendor: u16, device: u16) -> bool {
     vendor == 0x8086 && OLD_INTEL.contains(&device)
@@ -187,6 +207,16 @@ pub(crate) fn children_draw_on_cpu() {
         // else in Shine writes the environment then.
         unsafe { std::env::set_var("SHINE_GPU_DRAW", "0") };
     }
+}
+
+/// Hand back to the system what a GPU that was tried and let go of (see
+/// `end_display`) leaves free in this program's heap. The C library keeps
+/// freed memory for later: after Mesa's software renderer was refused,
+/// some 60 MB of it, in a program that may never allocate that much again.
+#[cfg(target_os = "linux")]
+pub(crate) fn give_back_memory() {
+    // SAFETY: a plain glibc call; it only returns pages that are free.
+    unsafe { libc::malloc_trim(0) };
 }
 
 /// Whether the OpenGL a device described as `description` gives is Mesa
@@ -312,22 +342,93 @@ fn blend_state(gl: &glow::Context, blend: BlendMode) {
     }
 }
 
-/// The shader's number for a blend mode (see `BlitProgram`).
-fn mode_number(blend: BlendMode) -> f32 {
-    match blend {
-        BlendMode::Alpha => 0.0,
-        BlendMode::Add => 1.0,
-        BlendMode::Subtract => 2.0,
-        BlendMode::Multiply => 3.0,
-        BlendMode::Screen => 4.0,
-        BlendMode::Replace => 5.0,
-        BlendMode::Premultiplied => 6.0,
-    }
-}
-
 /// Draw `blit` of `src` onto `dst`, blending over what is there. `false`,
 /// with nothing drawn, on a GPU that cannot run the shader this one needs.
+///
+/// An image with rounded corners, square to the target, is drawn in
+/// pieces: its four corners by the shader that works out how much of each
+/// pixel the curve leaves, the rest (nearly all of a window) by one that
+/// does not. That shader is 38 instructions a pixel on Intel's third
+/// generation, which runs them all, and a window manager draws every
+/// window with it on every frame.
 pub(crate) fn blit(dst: &Texture, src: &Texture, blit: &Blit) -> bool {
+    let (sx, sy, sw, sh) = blit.sub;
+    let t = &blit.xform;
+    let radius = blit.corner_radius.min(sw / 2.0).min(sh / 2.0).max(0.0);
+    let square = !blit.check_inside && t.b == 0.0 && t.c == 0.0;
+    // Read where nothing has to keep it inside the region (see
+    // `BlitKey::simple`): the whole image, smoothly, where the texture's own
+    // clamping does; or any part of one at its own size on whole pixels,
+    // where every pixel reads the middle of a texel of the region. That is
+    // how a window manager draws a window: a part of the buffer the app
+    // drew it in, which is larger than the window.
+    let whole = sx == 0.0 && sy == 0.0 && sw == src.w as f64 && sh == src.h as f64;
+    let at_its_size = t.a == 1.0
+        && t.d == 1.0
+        && t.tx.fract() == 0.0
+        && t.ty.fract() == 0.0
+        && sx.fract() == 0.0
+        && sy.fract() == 0.0;
+    let simple = square && ((whole && blit.linear) || at_its_size);
+    if radius > 0.0
+        && square
+        && t.a > 0.0
+        && t.d > 0.0
+        && let Some(pieces) = rounded_pieces(t, sw, sh, radius, blit.clip)
+    {
+        for (clip, corner) in pieces {
+            if !blit_part(dst, src, blit, clip, corner, simple && !corner) {
+                return false;
+            }
+        }
+        return true;
+    }
+    blit_part(dst, src, blit, blit.clip, radius > 0.0, simple && radius <= 0.0)
+}
+
+/// The pixels of a region drawn square to the target through `t` (`w` ×
+/// `h` of it), with corners of `radius`, in the pieces [`blit`] draws:
+/// each piece's pixels within `clip`, and whether it is a corner. `None`
+/// when the corners meet, and it is drawn whole.
+///
+/// A pixel outside the corners has its middle past the curve on one side
+/// at least, and the rounded shader covers it whole: so the pieces between
+/// the corners are the same pixels drawn the same, without the curve.
+fn rounded_pieces(t: &Transform, w: f64, h: f64, radius: f64, clip: Clip) -> Option<Vec<(Clip, bool)>> {
+    let (left, top) = (t.tx, t.ty);
+    let (right, bottom) = (t.tx + t.a * w, t.ty + t.d * h);
+    let (across, down) = (radius * t.a, radius * t.d);
+    let (x0, y0, x1, y1) = (left.floor(), top.floor(), right.ceil(), bottom.ceil());
+    let (l, r) = ((left + across).ceil(), (right - across).floor());
+    let (tp, b) = ((top + down).ceil(), (bottom - down).floor());
+    if !(x0 <= l && l <= r && r <= x1 && y0 <= tp && tp <= b && b <= y1) {
+        return None;
+    }
+    let part = |px0: f64, py0: f64, px1: f64, py1: f64| -> Option<Clip> {
+        let fit = |v: f64, lo: usize, hi: usize| (v.max(0.0) as usize).clamp(lo, hi);
+        let piece = Clip {
+            x0: fit(px0, clip.x0, clip.x1),
+            y0: fit(py0, clip.y0, clip.y1),
+            x1: fit(px1, clip.x0, clip.x1),
+            y1: fit(py1, clip.y0, clip.y1),
+        };
+        (piece.x0 < piece.x1 && piece.y0 < piece.y1).then_some(piece)
+    };
+    let pieces = [
+        (part(l, y0, r, y1), false),
+        (part(x0, tp, l, b), false),
+        (part(r, tp, x1, b), false),
+        (part(x0, y0, l, tp), true),
+        (part(r, y0, x1, tp), true),
+        (part(x0, b, l, y1), true),
+        (part(r, b, x1, y1), true),
+    ];
+    Some(pieces.into_iter().filter_map(|(piece, corner)| Some((piece?, corner))).collect())
+}
+
+/// Draw the pixels `clip` holds of `blit`, its corners rounded or not, with
+/// the plain shader or the general one.
+fn blit_part(dst: &Texture, src: &Texture, blit: &Blit, clip: Clip, rounded: bool, simple: bool) -> bool {
     let dev = &dst.dev;
     let gl = &dev.gl;
     let (sx, sy, sw, sh) = blit.sub;
@@ -336,14 +437,15 @@ pub(crate) fn blit(dst: &Texture, src: &Texture, blit: &Blit) -> bool {
     let Some(p) = dev.blit_program(BlitKey {
         mode: shader_mode(blit.blend),
         check_inside: blit.check_inside,
-        rounded: radius > 0.0,
-        nearest: !blit.linear,
+        rounded,
+        nearest: !blit.linear && !simple,
         opaque: blit.opaque,
+        simple,
     }) else {
         return false;
     };
     dst.bind_target();
-    blit.clip.apply(gl);
+    clip.apply(gl);
     blend_state(gl, blit.blend);
     // SAFETY: GL calls on the device's current context.
     unsafe {
@@ -359,6 +461,13 @@ pub(crate) fn blit(dst: &Texture, src: &Texture, blit: &Blit) -> bool {
         gl.uniform_3_f32(p.row1.as_ref(), t.b as f32, t.d as f32, t.ty as f32);
         gl.uniform_2_f32(p.texture_size.as_ref(), src.w as f32, src.h as f32);
         gl.uniform_4_f32(p.sub.as_ref(), sx as f32, sy as f32, sw as f32, sh as f32);
+        gl.uniform_4_f32(
+            p.uv_map.as_ref(),
+            sx as f32,
+            sy as f32,
+            1.0 / src.w as f32,
+            1.0 / src.h as f32,
+        );
         // Red and blue swapped, as the textures hold them (see `program`).
         let [r, g, b, a] = blit.tint;
         gl.uniform_4_f32(p.tint.as_ref(), b, g, r, a);
@@ -404,6 +513,77 @@ pub(crate) enum Cover<'a> {
     },
 }
 
+/// The middle of the first texel of the shape atlas's row of every
+/// coverage, nothing to all (256 texels, `n` covering `n` of 255), in
+/// texels: what each piece of a rectangle reads its coverage from (see
+/// [`fill`]). Kept there like any shape, and put back when the atlas is
+/// made anew.
+fn coverage_row(dev: &Device) -> Option<(f32, f32)> {
+    const ROW: GlyphKey = (u64::MAX, '\u{0}');
+    let (x, y) = match kept_shape(dev, ROW) {
+        Some(at) => at,
+        None => {
+            let levels: Vec<u8> = (0..=255).collect();
+            keep_shape(dev, ROW, &levels, 256, 1)?
+        }
+    };
+    Some((x as f32 + 0.5, y as f32 + 0.5))
+}
+
+/// An axis-aligned rectangle (`rect`, in device pixels, already cut to
+/// the scissor) cut into the pieces of `area` (its pixel box) that are each
+/// covered by the same amount, as `fill_axis_aligned_rect` covers them:
+/// the part across a pixel that is inside, times how many of four rows
+/// down the pixel are inside. That is whole for all but the columns and
+/// rows its edges cross, so a rectangle on whole pixels is one piece, and
+/// one with every edge between pixels is nine. Without `antialias` a pixel
+/// is in or out by half. Each piece is pushed as its box and its cover.
+pub(crate) fn rect_pieces(
+    rect: (f64, f64, f64, f64),
+    area: Clip,
+    antialias: bool,
+    out: &mut Vec<(usize, usize, usize, usize, f32)>,
+) {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let across = |px: f64| (px + 1.0).min(rx1) - px.max(rx0);
+    let across = |px: f64| across(px).clamp(0.0, 1.0);
+    let down = |py: f64| {
+        (0..4).filter(|s| {
+            let at = py + (f64::from(*s) + 0.5) / 4.0;
+            at >= ry0 && at < ry1
+        })
+        .count() as f64
+            / 4.0
+    };
+    let columns = runs(area.x0, area.x1, rx0, rx1, across);
+    let rows = runs(area.y0, area.y1, ry0, ry1, down);
+    for &(y0, y1, vertical) in &rows {
+        for &(x0, x1, horizontal) in &columns {
+            let mut cover = horizontal * vertical;
+            if !antialias {
+                cover = if cover >= 0.5 { 1.0 } else { 0.0 };
+            }
+            if cover > 0.0 {
+                out.push((x0, y0, x1, y1, cover as f32));
+            }
+        }
+    }
+}
+
+/// The pixels `lo..hi` of a row or a column a shape from `r0` to `r1`
+/// crosses, in runs of the same `value`: one pixel for each edge, and
+/// whatever lies between them and around them.
+fn runs(lo: usize, hi: usize, r0: f64, r1: f64, value: impl Fn(f64) -> f64) -> Vec<(usize, usize, f64)> {
+    let (a, b) = (r0.floor(), r1.floor());
+    let mut at: Vec<usize> = [lo as f64, a, a + 1.0, b, b + 1.0, hi as f64]
+        .iter()
+        .map(|&v| v.clamp(lo as f64, hi as f64) as usize)
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    at.windows(2).map(|w| (w[0], w[1], value(w[0] as f64))).filter(|r| r.2 > 0.0).collect()
+}
+
 /// Where the shape atlas holds `key`'s coverage, if it does.
 pub(crate) fn kept_shape(dev: &Device, key: GlyphKey) -> Option<(usize, usize)> {
     dev.shapes.borrow().get(key)
@@ -430,6 +610,44 @@ pub(crate) fn keep_shape(
         .map(|(at, _)| at)
 }
 
+/// Where the atlas of pictures holds `key`'s, if it does.
+pub(crate) fn kept_picture(dev: &Device, key: GlyphKey) -> Option<(usize, usize)> {
+    dev.pictures.borrow().get(key)
+}
+
+/// Keep a picture (`w` × `h` texels, four bytes each, as a texture holds
+/// them) in the atlas of pictures under `key`; where it went, or `None`
+/// for one too large to keep. As [`keep_shape`]: pictures waiting in the
+/// batch are drawn first if the atlas has to be made anew for this one.
+pub(crate) fn keep_picture(
+    dev: &Device,
+    key: GlyphKey,
+    texels: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<(usize, usize)> {
+    if !dev.pictures.borrow().has_room(w, h) {
+        batch::flush(dev);
+    }
+    dev.pictures
+        .borrow_mut()
+        .place(&dev.gl, key, texels, w, h)
+        .map(|(at, _)| at)
+}
+
+/// Add a picture already in the atlas of pictures to the batch: the
+/// pixels `area` of `dst`, each reading the atlas at `u + (x - x0) · du`
+/// (likewise down), tinted with `tint`, blended as alpha.
+pub(crate) fn picture(dst: &Texture, area: Clip, tint: [f32; 4], u: f32, v: f32, du: f32, dv: f32) -> bool {
+    let quad = batch::Quad {
+        area: (area.x0 as f32, area.y0 as f32, area.x1 as f32, area.y1 as f32),
+        colour: tint,
+        texels: batch::Texels::Picture { u, v, du, dv },
+        hard: None,
+    };
+    batch::add(dst, BlendMode::Alpha, &quad)
+}
+
 /// A shape filled onto a target, as `raster::fill_paths_with` fills it.
 pub(crate) struct Fill {
     /// Straight RGBA, when there is no gradient.
@@ -454,27 +672,44 @@ pub(crate) fn can_fill(blend: BlendMode) -> bool {
 pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
     if fill.gradient.is_none() {
         let Clip { x0, y0, x1, y1 } = fill.area;
-        let area = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
-        let quad = match &cover {
-            Cover::Rect(rx0, ry0, rx1, ry1) => Some(batch::Quad {
-                area,
-                rect: [*rx0 as f32, *ry0 as f32, *rx1 as f32, *ry1 as f32],
-                mask: None,
-                colour: fill.colour,
-                antialias: fill.antialias,
-            }),
-            Cover::Kept { origin, corner } => Some(batch::Quad {
-                area,
-                rect: [0.0; 4],
-                mask: Some([origin.0 as f32, origin.1 as f32, corner.0 as f32, corner.1 as f32]),
-                colour: fill.colour,
-                antialias: fill.antialias,
-            }),
-            Cover::Mask { .. } => None,
-        };
-        if let Some(quad) = quad {
-            batch::add(dst, fill.blend, &quad);
-            return true;
+        match &cover {
+            // In pieces, each of one coverage (see `rect_pieces`), which is
+            // read from the atlas's row of every coverage there is.
+            Cover::Rect(rx0, ry0, rx1, ry1) => {
+                let Some((u, v)) = coverage_row(&dst.dev) else {
+                    return false;
+                };
+                let mut pieces = Vec::new();
+                rect_pieces((*rx0, *ry0, *rx1, *ry1), fill.area, fill.antialias, &mut pieces);
+                for (px0, py0, px1, py1, cover) in pieces {
+                    let level = crate::raster::cov8(cover);
+                    let quad = batch::Quad {
+                        area: (px0 as f32, py0 as f32, px1 as f32, py1 as f32),
+                        colour: fill.colour,
+                        texels: batch::Texels::One(u + level as f32, v),
+                        // Read hard, a whole texel is all of it still; a
+                        // part of one would be none.
+                        hard: (level < 255).then_some(false),
+                    };
+                    if !batch::add(dst, fill.blend, &quad) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            Cover::Kept { origin, corner } => {
+                let quad = batch::Quad {
+                    area: (x0 as f32, y0 as f32, x1 as f32, y1 as f32),
+                    colour: fill.colour,
+                    texels: batch::Texels::From(
+                        corner.0 as f32 + (x0 as i64 - origin.0) as f32,
+                        corner.1 as f32 + (y0 as i64 - origin.1) as f32,
+                    ),
+                    hard: Some(!fill.antialias),
+                };
+                return batch::add(dst, fill.blend, &quad);
+            }
+            Cover::Mask { .. } => {}
         }
     }
     let dev = &dst.dev;
@@ -561,6 +796,7 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
                 gl.uniform_2_f32(p.mask_scale.as_ref(), 1.0 / cw as f32, 1.0 / ch as f32);
             }
             Cover::Kept { origin, corner } => {
+                dev.shapes.borrow_mut().commit(gl);
                 let shapes = dev.shapes.borrow();
                 gl.active_texture(glow::TEXTURE1);
                 gl.bind_texture(glow::TEXTURE_2D, Some(shapes.texture));
@@ -702,6 +938,7 @@ pub(crate) fn draw_glyphs(dst: &Texture, paint: &TextPaint, glyphs: &[GlyphDraw]
     if places.len() != glyphs.len() {
         return false;
     }
+    dev.atlas.borrow_mut().commit(gl);
     let atlas_size = dev.atlas.borrow().size as f32;
     let atlas_texture = dev.atlas.borrow().texture;
 

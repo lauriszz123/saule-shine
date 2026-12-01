@@ -17,7 +17,9 @@
 
 use std::time::Duration;
 
-use minifb::{CursorStyle, InputCallback, Key};
+use minifb::{InputCallback, Key};
+
+use crate::pointer::Cursor;
 use saule_ipc::{CallError, ConnId, Handler, Looper, ObjRef, ROOT, SharedMemory, Wire};
 
 use super::backend::Backend;
@@ -116,6 +118,14 @@ impl Handler for Events<'_> {
             ("scale", [scale]) => {
                 if let Some(scale) = float(scale).filter(|s| s.is_finite() && *s > 0.0) {
                     input.scale = scale.clamp(0.5, 4.0);
+                }
+            }
+            ("timing", [delay, interval, double]) => {
+                if let (Some(delay), Some(interval)) = (float(delay), float(interval)) {
+                    crate::keyboard::set_repeat_timing(delay, interval);
+                }
+                if let Some(double) = float(double) {
+                    crate::mouse::set_double_click_time(double);
                 }
             }
             ("leave", []) => input.pointer = None,
@@ -497,7 +507,6 @@ impl Backend for Client {
     }
 
     fn pump(&mut self) {
-        self.input.wheel = (0.0, 0.0);
         // The loop has looked at the buttons since the last pump.
         self.input.buttons.next();
         let Client { looper, input, .. } = self;
@@ -512,14 +521,22 @@ impl Backend for Client {
         if !looper.is_open(self.conn) {
             self.input.open = false;
         }
-        self.wheel = self.input.wheel;
+        // All the wheel turned since the last pump took it, here or while
+        // a frame waited for the server (`committed`): turns that came in
+        // that wait were thrown away by the next pump, and the busier the
+        // server, the more of a scroll was lost.
+        self.wheel = std::mem::take(&mut self.input.wheel);
     }
 
     /// Everything the server sends comes down the one connection, input
     /// and the window's own changes alike, so waiting on it is waiting
     /// for anything at all to happen to the window.
+    /// The display server keeps the window's last frame.
+    fn keeps_frame(&self) -> bool {
+        true
+    }
+
     fn rest(&mut self, timeout: Duration) -> bool {
-        self.input.wheel = (0.0, 0.0);
         self.input.buttons.next();
         let Client { looper, input, .. } = self;
         // The wait is counted in whole milliseconds, rounded down: one
@@ -539,7 +556,7 @@ impl Backend for Client {
         if !looper.is_open(self.conn) {
             self.input.open = false;
         }
-        self.wheel = self.input.wheel;
+        self.wheel = std::mem::take(&mut self.input.wheel);
         true
     }
 
@@ -619,8 +636,8 @@ impl Backend for Client {
 
     fn set_topmost(&mut self, _topmost: bool) {}
 
-    fn set_cursor(&mut self, cursor: CursorStyle) {
-        self.tell("setCursor", vec![Wire::Str(cursor_name(cursor).into())]);
+    fn set_cursor(&mut self, cursor: Cursor) {
+        self.tell("setCursor", vec![Wire::Str(cursor.name().into())]);
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {
@@ -670,19 +687,6 @@ impl Backend for Client {
     }
 }
 
-/// The name `Mouse.setCursor` takes for a cursor style.
-fn cursor_name(style: CursorStyle) -> &'static str {
-    match style {
-        CursorStyle::Arrow => "arrow",
-        CursorStyle::Ibeam => "ibeam",
-        CursorStyle::Crosshair => "crosshair",
-        CursorStyle::ClosedHand => "grab",
-        CursorStyle::OpenHand => "hand",
-        CursorStyle::ResizeLeftRight => "resizeleftright",
-        CursorStyle::ResizeUpDown => "resizeupdown",
-        CursorStyle::ResizeAll => "resizeall",
-    }
-}
 
 impl Drop for Client {
     fn drop(&mut self) {

@@ -615,7 +615,10 @@ impl Renderer {
         let within = scissor.unwrap_or(Rect::surface(tw, th));
         for corner in corners {
             self.st.scissor = Some(within.intersect(&corner));
+            // The piece is this corner, whatever the scissor leaves of it.
+            self.piece = Some(corner);
             let drawn = self.rectangle_path("fill", x, y, w, h, rx, ry);
+            self.piece = None;
             self.st.scissor = scissor;
             drawn?;
         }
@@ -720,7 +723,10 @@ impl Renderer {
         let within = scissor.unwrap_or(Rect::surface(tw, th));
         for corner in corners {
             self.st.scissor = Some(within.intersect(&corner));
+            // The piece is this corner, whatever the scissor leaves of it.
+            self.piece = Some(corner);
             let drawn = self.rectangle_path("line", x, y, w, h, rx, ry);
+            self.piece = None;
             self.st.scissor = scissor;
             drawn?;
         }

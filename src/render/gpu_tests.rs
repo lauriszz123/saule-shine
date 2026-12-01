@@ -80,7 +80,7 @@ const SCENES: &[(&str, Scene)] = &[
     ("an image with rounded corners", |r| {
         backdrop(r);
         let image = pattern(r)?;
-        r.draw_rounded(image, 30.0, 40.0, 9.0)
+        r.draw_rounded(image, 30.0, 40.0, 9.0, None, None)
     }),
     ("a frame of a sheet, doubled", |r| {
         backdrop(r);
@@ -102,6 +102,86 @@ const SCENES: &[(&str, Scene)] = &[
         r.draw_canvas(image, 5.0, 5.0, 0.0, 2.0, 2.0, 0.0, 0.0)?;
         r.set_canvas(None)?;
         r.draw_canvas(canvas, 30.0, 20.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    }),
+    ("an icon in a motion's picture, faded in, then drawn as itself", |r| {
+        // What the window manager's Dock does as it hides and shows again
+        // (its `Transition`): its icons drawn small into a picture of it,
+        // the picture faded in, premultiplied, and then each icon drawn as
+        // itself once the motion is over. An icon came out black on a GMA
+        // 3150 after that.
+        // The first time the icon is drawn at all is into the picture, as
+        // with a Dock that hides: it is not on the screen before.
+        backdrop(r);
+        let icon = pattern(r)?;
+        for round in 0..3 {
+            let picture = r.new_canvas(150, 40)?;
+            r.set_canvas(Some(picture))?;
+            r.clear(Some((0.0, 0.0, 0.0, 0.0)));
+            r.set_color(0.3, 0.3, 0.35, 0.8);
+            r.rectangle("fill", 0.0, 0.0, 150.0, 40.0, 0.0, 0.0)?;
+            r.set_color(1.0, 1.0, 1.0, 1.0);
+            r.draw_canvas(icon, 10.0, 6.0, 0.0, 0.66, 0.66, 0.0, 0.0)?;
+            r.draw_canvas(icon, 50.0, 6.0, 0.0, 0.66, 0.66, 0.0, 0.0)?;
+            r.set_canvas(None)?;
+            r.set_blend_mode("premultiplied")?;
+            r.set_color(1.0, 1.0, 1.0, 0.5 + 0.2 * round as f64);
+            r.draw_canvas(picture, 5.0, 40.0 + 25.0 * round as f64, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+            r.set_color(1.0, 1.0, 1.0, 1.0);
+            r.set_blend_mode("alpha")?;
+        }
+        r.draw_canvas(icon, 120.0, 4.0, 0.0, 0.66, 0.66, 0.0, 0.0)?;
+        r.draw_canvas(icon, 4.0, 4.0, 0.0, 0.66, 0.66, 0.0, 0.0)
+    }),
+    ("a canvas moved up into another, its pixels as they are", |r| {
+        // What a kept picture of a scrolled list does (uikit's LazyView):
+        // the part still wanted moved into a spare canvas, premultiplied,
+        // and the band that came into view drawn into it afterwards.
+        backdrop(r);
+        let image = pattern(r)?;
+        let first = r.new_canvas(60, 90)?;
+        r.set_canvas(Some(first))?;
+        r.clear(Some((0.0, 0.0, 0.0, 0.0)));
+        r.draw_canvas(image, 0.0, 0.0, 0.0, 1.5, 3.0, 0.0, 0.0)?;
+        let second = r.new_canvas(60, 90)?;
+        r.set_canvas(Some(second))?;
+        r.clear(Some((0.0, 0.0, 0.0, 0.0)));
+        r.set_blend_mode("premultiplied")?;
+        r.draw_canvas(first, 0.0, -30.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        r.set_blend_mode("alpha")?;
+        r.set_color(0.2, 0.7, 0.3, 1.0);
+        r.rectangle("fill", 0.0, 60.0, 60.0, 30.0, 0.0, 0.0)?;
+        r.set_color(1.0, 1.0, 1.0, 1.0);
+        r.set_canvas(None)?;
+        r.set_blend_mode("premultiplied")?;
+        r.draw_canvas(second, 20.0, 10.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        r.set_blend_mode("alpha")
+    }),
+    ("a picture changed after it was drawn, drawn again", |r| {
+        backdrop(r);
+        let image = pattern(r)?;
+        r.draw_canvas(image, 4.0, 4.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        // A pixel set, on the CPU: the copy drawn from is not the old one.
+        for x in 0..40 {
+            r.set_pixel(image, x, 15, 0xFFFF_FF00)?;
+        }
+        r.draw_canvas(image, 60.0, 4.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        // A canvas drawn, drawn into on the GPU, and drawn again.
+        let canvas = r.new_canvas(30, 30)?;
+        r.set_canvas(Some(canvas))?;
+        r.clear(Some((0.0, 0.0, 1.0, 0.5)));
+        r.set_canvas(None)?;
+        r.draw_canvas(canvas, 4.0, 60.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        r.set_canvas(Some(canvas))?;
+        r.set_color(1.0, 0.0, 0.0, 1.0);
+        r.rectangle("fill", 5.0, 5.0, 10.0, 10.0, 0.0, 0.0)?;
+        r.set_canvas(None)?;
+        r.set_color(1.0, 1.0, 1.0, 1.0);
+        r.draw_canvas(canvas, 60.0, 60.0, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+        // Stretched from one column and one row, as a shadow's sides are,
+        // and smaller, smoothly.
+        r.draw_frame(image, Rect::new(20.0, 0.0, 1.0, 30.0), 100.0, 60.0, 0.0, 40.0, 1.0, 0.0, 0.0)?;
+        r.draw_frame(image, Rect::new(0.0, 10.0, 40.0, 1.0), 100.0, 95.0, 0.0, 1.0, 12.0, 0.0, 0.0)?;
+        r.draw_canvas(image, 110.0, 4.0, 0.0, 0.6, 0.6, 0.0, 0.0)
     }),
     ("the GPU and the CPU taking turns", |r| {
         backdrop(r);
@@ -159,7 +239,7 @@ const SCENES: &[(&str, Scene)] = &[
         let image = pattern(r)?;
         for (i, mode) in ["replace", "add", "subtract", "multiply", "screen"].iter().enumerate() {
             r.set_blend_mode(mode)?;
-            r.draw_rounded(image, 5.0 + i as f64 * 30.0, 50.0, 8.0)?;
+            r.draw_rounded(image, 5.0 + i as f64 * 30.0, 50.0, 8.0, None, None)?;
         }
         Ok(())
     }),
@@ -176,7 +256,7 @@ const SCENES: &[(&str, Scene)] = &[
             }
         }
         r.upload_opaque(window, &frame)?;
-        r.draw_rounded(window, 10.0, 10.0, 6.0)?;
+        r.draw_rounded(window, 10.0, 10.0, 6.0, None, None)?;
         r.set_color(1.0, 1.0, 1.0, 0.5);
         r.draw_canvas(window, 70.0, 30.0, 0.2, 1.3, 1.3, 0.0, 0.0)?;
         // And read back by the CPU, alpha and all.
@@ -189,6 +269,27 @@ const SCENES: &[(&str, Scene)] = &[
         }
         r.set_color(1.0, 1.0, 1.0, 1.0);
         r.draw_canvas(copy, 140.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    }),
+    ("a part of a window's frame, as a display server takes it", |r| {
+        backdrop(r);
+        let window = r.new_blank_image(50, 40)?;
+        let mut frame = Vec::new();
+        for y in 0..40u32 {
+            for x in 0..50u32 {
+                frame.extend_from_slice(&(((x * 5) << 16) | ((y * 6) << 8) | 40).to_le_bytes());
+            }
+        }
+        r.upload_opaque(window, &frame)?;
+        // Then 12×7 of it at 30, 20 changes, alpha junk and all.
+        let mut part = Vec::new();
+        for y in 0..7u32 {
+            for x in 0..12u32 {
+                part.extend_from_slice(&(0x7f00_0000 | (200 << 16) | ((x * 20) << 8) | (y * 30)).to_le_bytes());
+            }
+        }
+        r.upload_opaque_rect(window, &part, (30, 20, 12, 7))?;
+        r.set_color(1.0, 1.0, 1.0, 1.0);
+        r.draw_canvas(window, 20.0, 15.0, 0.0, 2.0, 2.0, 0.0, 0.0)
     }),
     ("rectangles on and off the pixel grid", |r| {
         backdrop(r);
@@ -681,6 +782,22 @@ fn a_frame_of_a_window_timed() {
     let device = Rc::new(device);
     let mut r = Renderer::headless(720, 480);
     r.attach_gpu_always(Rc::clone(&device));
+    // Pictures, when asked for (`SHINE_PICTURES=16`): each its own image,
+    // drawn with rounded corners between the cards, as a page of
+    // wallpapers or a folder of photographs draws them.
+    let count: i32 = std::env::var("SHINE_PICTURES").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut pictures = Vec::new();
+    for i in 0..count {
+        let image = r.new_blank_image(96, 60).expect("an image");
+        for y in 0..60 {
+            for x in 0..96 {
+                let shade = ((x * 2 + y * 3 + i * 40) % 256) as u32;
+                r.set_pixel(image, i64::from(x), i64::from(y), 0xFF00_0000 | (shade << 16) | (0x80 << 8) | (255 - shade))
+                    .expect("a pixel");
+            }
+        }
+        pictures.push(image);
+    }
     let frame = |r: &mut Renderer, shift: f64| -> Result<(), String> {
         r.set_scissor(None);
         r.clear(Some((0.13, 0.13, 0.15, 1.0)));
@@ -718,6 +835,19 @@ fn a_frame_of_a_window_timed() {
                 r.rectangle("fill", 242.0, y + 27.0, 444.0, 1.0, 0.0, 0.0)?;
             }
         }
+        for (i, &image) in pictures.iter().enumerate() {
+            let (column, row) = ((i % 4) as f64, (i / 4) as f64);
+            let (x, y) = (232.0 + column * 112.0, 70.0 + row * 84.0 - shift);
+            r.set_color(1.0, 1.0, 1.0, 1.0);
+            // Plain, as icons are drawn, or rounded, as a window's picture is.
+            if std::env::var_os("SHINE_PICTURES_PLAIN").is_some() {
+                r.draw_canvas(image, x, y, 0.0, 1.0, 1.0, 0.0, 0.0)?;
+            } else {
+                r.draw_rounded(image, x, y, 8.0, None, None)?;
+            }
+            r.set_color(0.9, 0.9, 0.9, 1.0);
+            r.print("Evening", x + 4.0, y + 62.0)?;
+        }
         r.set_scissor(None);
         Ok(())
     };
@@ -725,6 +855,9 @@ fn a_frame_of_a_window_timed() {
         crate::gpu::batch::flush(device);
         // SAFETY: a GL call on the device's current context.
         unsafe { glow::HasContext::flush(&device.gl) };
+        // With `SHINE_TRACE_FRAMES=1`: how many shapes went in how many
+        // draws, as a program's own frames are told of.
+        crate::trace::frame(std::time::Duration::ZERO, std::time::Duration::ZERO);
     };
     // Twice first: glyphs and shapes take their places in the atlases.
     for _ in 0..2 {

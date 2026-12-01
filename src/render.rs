@@ -77,6 +77,10 @@ pub struct Renderer {
     /// one the last fill kept so: see `mirror::Known`.
     pub(crate) known: std::collections::HashMap<u64, mirror::Known>,
     pub(crate) kept_whole: Option<mirror::Known>,
+    /// The part of the next shape that is being drawn, when a shape is
+    /// drawn in pieces (a corner of a large rounded rectangle): see
+    /// `Renderer::gpu_fill_kept`.
+    pub(crate) piece: Option<crate::raster::Rect>,
     /// Runs of text drawn once on the GPU and not yet kept whole: see
     /// `Renderer::gpu_text_kept`.
     pub(crate) runs_seen: std::collections::HashSet<u64>,
@@ -105,6 +109,7 @@ impl Renderer {
             gpu: None,
             known: std::collections::HashMap::new(),
             kept_whole: None,
+            piece: None,
             runs_seen: std::collections::HashSet::new(),
         }
     }
