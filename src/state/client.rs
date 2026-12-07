@@ -622,6 +622,10 @@ impl Backend for Client {
         self.input.focused
     }
 
+    fn text_input(&mut self, wanted: bool) {
+        self.tell("setTextInput", vec![Wire::Bool(wanted)]);
+    }
+
     fn set_title(&mut self, title: &str) {
         self.tell("setTitle", vec![Wire::Str(title.to_string())]);
     }

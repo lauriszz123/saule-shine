@@ -148,6 +148,10 @@ impl Engine {
         resized
     }
 
+    pub fn text_input(&mut self, wanted: bool) {
+        self.backend.text_input(wanted);
+    }
+
     pub fn set_title(&mut self, title: &str) {
         self.backend.set_title(title);
     }

@@ -130,6 +130,8 @@ pub(super) struct Display {
     crtc: crtc::Handle,
     width: usize,
     height: usize,
+    /// Its size in millimetres, where the screen says.
+    millimetres: Option<(usize, usize)>,
     /// Two buffers when flipping, the first of them alone when not.
     frames: Vec<Frame>,
     /// Which of `frames` is on screen.
@@ -205,12 +207,19 @@ impl Display {
 
         let (w, h) = mode.size();
         let (width, height) = (w as usize, h as usize);
+        // How large the screen is, where it says (a panel's EDID or VBT):
+        // some say only their shape (16 by 9 mm), or nothing.
+        let millimetres = conn
+            .size()
+            .filter(|&(wide, high)| wide >= 50 && high >= 50)
+            .map(|(wide, high)| (wide as usize, high as usize));
 
         let mut display = Display {
             card,
             crtc,
             width,
             height,
+            millimetres,
             frames: Vec::new(),
             front: 0,
             flipping: true,
@@ -261,6 +270,11 @@ impl Display {
 
     pub(super) fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    /// The screen's width and height in millimetres, where it says.
+    pub(super) fn millimetres(&self) -> Option<(usize, usize)> {
+        self.millimetres
     }
 
     /// The DRM device, for GBM to allocate on (see `console::gpu`).

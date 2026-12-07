@@ -175,7 +175,7 @@ impl Backend for Console {
     }
 
     fn scale(&self) -> f64 {
-        crate::window::screen_scale(self.display.size().1)
+        crate::window::screen_scale(self.display.size(), self.display.millimetres())
     }
 
     fn backing_scale(&self) -> f64 {

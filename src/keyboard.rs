@@ -729,7 +729,12 @@ fn keyboard_has_key_repeat() -> Result<bool, String> {
 /// Disabling it also drops whatever has been buffered.
 #[saule_export(class = "Keyboard", name = "setTextInput")]
 fn keyboard_set_text_input(enable: bool) {
-    TEXT_ENABLED.with(|enabled| enabled.set(enable));
+    let was = TEXT_ENABLED.with(|enabled| enabled.replace(enable));
+    // Said to the display server when it changes: it shows an on-screen
+    // keyboard where the machine has none.
+    if was != enable {
+        let _ = crate::state::with(|e| e.text_input(enable));
+    }
 
     if !enable {
         // Drop text already queued this frame, so disabling mid-frame does not
@@ -739,6 +744,28 @@ fn keyboard_set_text_input(enable: bool) {
                 .retain(|m| !matches!(m, KeyMessage::Text(_)))
         });
     }
+}
+
+/// `Keyboard.typeText(text)` — `text` typed, as if on a keyboard: what an
+/// on-screen keyboard types into the program drawing it. It arrives as
+/// typed text does, and only while text is being collected.
+#[saule_export(class = "Keyboard", name = "typeText")]
+fn keyboard_type_text(text: String) {
+    if TEXT_ENABLED.with(Cell::get) && !text.is_empty() {
+        push_message(KeyMessage::Text(text));
+    }
+}
+
+/// `Keyboard.pressKey(name)` — the key called `name` ("backspace",
+/// "return") pressed and let go of, as if on a keyboard: an on-screen
+/// keyboard's keys that are not text. Events only: `isDown` stays false.
+#[saule_export(class = "Keyboard", name = "pressKey")]
+fn keyboard_press_key(name: String) -> Result<(), String> {
+    let key = parse_key(&name).ok_or_else(|| format!("no key called {name:?}"))?;
+    let mods = Modifiers::default();
+    push_message(KeyMessage::Down { key, mods });
+    push_message(KeyMessage::Up { key, mods });
+    Ok(())
 }
 
 /// `Keyboard.hasTextInput()` — whether typed text is being collected.

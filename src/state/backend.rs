@@ -117,6 +117,11 @@ pub(crate) trait Backend {
 
     fn set_title(&mut self, title: &str);
 
+    /// The program wants typed text (a text field has the keyboard), or no
+    /// longer does: a display server shows an on-screen keyboard for it
+    /// where there is no keyboard. Nothing elsewhere.
+    fn text_input(&mut self, _wanted: bool) {}
+
     fn position(&self) -> (i64, i64);
 
     fn set_position(&mut self, x: i64, y: i64);

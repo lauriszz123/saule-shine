@@ -55,6 +55,8 @@ enum Happened {
     Frame(i64),
     Title(i64, String),
     Cursor(i64, String),
+    Fullscreen(i64, bool),
+    TextInput(i64, bool),
     Closed(i64),
 }
 
@@ -72,6 +74,14 @@ pub enum WindowEventKind {
     /// The app wants the mouse `cursor` shown over its window to be another
     /// one: `"arrow"`, `"ibeam"`, `"hand"`, …
     Cursor,
+    /// The app asks for its window to fill the whole screen (`fullscreen`
+    /// true: a video, a presentation, a browser's F11), or to be shown as
+    /// before (false).
+    Fullscreen,
+    /// The app wants typed text (`textInput` true: a text field has the
+    /// keyboard), or no longer does: where the machine has no keyboard, an
+    /// on-screen one is shown.
+    TextInput,
     /// The window is gone: its app closed it or ended.
     Closed,
 }
@@ -88,6 +98,8 @@ pub struct WindowEvent {
     height: i64,
     resizable: bool,
     cursor: String,
+    fullscreen: bool,
+    text_input: bool,
 }
 
 impl WindowEvent {
@@ -100,6 +112,8 @@ impl WindowEvent {
             height: 0,
             resizable: true,
             cursor: String::new(),
+            fullscreen: false,
+            text_input: false,
         }
     }
 
@@ -120,6 +134,14 @@ impl WindowEvent {
             Happened::Cursor(id, cursor) => WindowEvent {
                 cursor,
                 ..WindowEvent::blank(WindowEventKind::Cursor, id)
+            },
+            Happened::Fullscreen(id, fullscreen) => WindowEvent {
+                fullscreen,
+                ..WindowEvent::blank(WindowEventKind::Fullscreen, id)
+            },
+            Happened::TextInput(id, text_input) => WindowEvent {
+                text_input,
+                ..WindowEvent::blank(WindowEventKind::TextInput, id)
             },
             Happened::Closed(id) => WindowEvent::blank(WindowEventKind::Closed, id),
         }
@@ -173,6 +195,18 @@ impl WindowEvent {
     #[saule(getter)]
     pub fn cursor(&self) -> String {
         self.cursor.clone()
+    }
+
+    /// For `TextInput`: whether the app wants typed text.
+    #[saule(getter, name = "textInput")]
+    pub fn text_input(&self) -> bool {
+        self.text_input
+    }
+
+    /// For `Fullscreen`: whether the window is to fill the screen.
+    #[saule(getter)]
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
     }
 }
 
@@ -529,6 +563,28 @@ impl Handler for Apps {
                     } else {
                         s.happened.push(Happened::Cursor(id, text));
                     }
+                    Ok(Vec::new())
+                })
+            }
+            "setTextInput" => {
+                let [id, Wire::Bool(on)] = args.as_slice() else {
+                    return Err("setTextInput(id, on)".into());
+                };
+                let (id, on) = (int(id)?, *on);
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(Happened::TextInput(id, on));
+                    Ok(Vec::new())
+                })
+            }
+            "setFullscreen" => {
+                let [id, Wire::Bool(on)] = args.as_slice() else {
+                    return Err("setFullscreen(id, on)".into());
+                };
+                let (id, on) = (int(id)?, *on);
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(Happened::Fullscreen(id, on));
                     Ok(Vec::new())
                 })
             }

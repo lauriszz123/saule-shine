@@ -127,22 +127,63 @@ pub(crate) fn chosen_scale() -> f64 {
     f64::from_bits(UI_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The scale a screen `height` pixels high is drawn at on the bare
-/// screen: the one chosen, or one that suits it. Nothing says how large
-/// the screen is, only how many pixels it has, so this goes by those: a
+/// The scale a screen of `pixels` (wide, high) is drawn at on the bare
+/// screen: the one chosen, or one that suits it. Where the screen says
+/// how large it is (`millimetres`), by how close its pixels are: a
+/// netbook's 10" panel at 118 to the inch is drawn a pixel to a point, an
+/// 8" tablet's at 190 half as large again. Where it does not, by its
+/// shorter side, so a screen turned on its side is drawn as large: a
 /// laptop's 1080 lines want everything a quarter larger than a netbook's
 /// 600, and a 4K screen twice.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn screen_scale(height: usize) -> f64 {
+pub(crate) fn screen_scale(pixels: (usize, usize), millimetres: Option<(usize, usize)>) -> f64 {
     let chosen = chosen_scale();
     if chosen > 0.0 {
         return chosen;
     }
-    match height {
+    if let Some(scale) = millimetres.and_then(|mm| density_scale(pixels, mm)) {
+        return scale;
+    }
+    match pixels.0.min(pixels.1) {
         0..=999 => 1.0,
         1000..=1299 => 1.25,
         1300..=1999 => 1.5,
         _ => 2.0,
+    }
+}
+
+/// Pixels to the inch a point is drawn at, a scale of 1: a netbook's.
+const POINTS_PER_INCH: f64 = 120.0;
+
+/// The scale for pixels as close as `pixels` across `millimetres` are:
+/// to the nearest quarter, from 1 to 3. None where the size cannot be
+/// right (a TV saying a metre for 640 pixels, a panel its shape).
+fn density_scale(pixels: (usize, usize), millimetres: (usize, usize)) -> Option<f64> {
+    let across = pixels.0.max(pixels.1) as f64;
+    let inches = millimetres.0.max(millimetres.1) as f64 / 25.4;
+    let per_inch = across / inches;
+    if !(60.0..=500.0).contains(&per_inch) {
+        return None;
+    }
+    let scale = (per_inch / POINTS_PER_INCH * 4.0).round() / 4.0;
+    Some(scale.clamp(1.0, 3.0))
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::density_scale;
+
+    #[test]
+    fn screens_draw_by_how_close_their_pixels_are() {
+        // HP Mini 210: 10.1", 1024x600.
+        assert_eq!(density_scale((1024, 600), (222, 125)), Some(1.0));
+        // Acer Iconia Tab 8W: 8", 800x1280 upright, and on its side.
+        assert_eq!(density_scale((800, 1280), (108, 172)), Some(1.5));
+        assert_eq!(density_scale((1280, 800), (172, 108)), Some(1.5));
+        // A 15.6" laptop at 1080 lines.
+        assert_eq!(density_scale((1920, 1080), (344, 194)), Some(1.25));
+        // A shape for a size.
+        assert_eq!(density_scale((1920, 1080), (16, 9)), None);
     }
 }
 
