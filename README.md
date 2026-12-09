@@ -648,3 +648,7 @@ The native ABI version is checked when the library loads, so a build made
 against one Saule toolchain is refused by a mismatched one, with both versions
 named. `Cargo.toml` tracks the Saule repository's `develop` branch while the
 SDK is unpublished; pin a tag there before cutting a release.
+
+## License
+
+[MIT](./LICENSE).
