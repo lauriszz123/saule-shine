@@ -67,7 +67,9 @@ impl Desktop {
                 ..WindowOptions::default()
             },
         )
-        .map_err(|e| format!("Window.create: {e}"))?;
+        // With minifb's reason: its message alone ("Failed to create
+        // window") says nothing of why.
+        .map_err(|e| format!("Window.create: {e:?}"))?;
 
         // In the middle of one monitor, whatever the system and however many
         // monitors it has; see `state/placement.rs`. On X11 the move waits

@@ -18,6 +18,10 @@ pub(crate) struct Texture {
     /// The EGLImage the texture is bound to, for one made over another
     /// process's buffer (`gpu::dmabuf::import`): destroyed with it.
     image: Option<*const std::ffi::c_void>,
+    /// Red and blue held as the buffer's own format has them, the other
+    /// way round from Shine's textures: sampling swaps them back (the
+    /// texture's swizzle), and so does reading the pixels out.
+    pub(crate) swapped: bool,
 }
 
 impl Texture {
@@ -69,6 +73,7 @@ impl Texture {
             w,
             h,
             image,
+            swapped: false,
         }
     }
 
@@ -183,6 +188,9 @@ impl Texture {
                 glow::PixelPackData::Slice(Some(bytes_of_mut(&mut buf[..self.w * self.h]))),
             );
         }
+        if self.swapped {
+            swap_red_blue(&mut buf[..self.w * self.h]);
+        }
     }
 
     /// Copy the `w` × `h` pixels at the texture's corner back into `buf`:
@@ -210,6 +218,9 @@ impl Texture {
                 glow::PixelPackData::Slice(Some(bytes_of_mut(&mut buf[..w * h]))),
             );
         }
+        if self.swapped {
+            swap_red_blue(&mut buf[..w * h]);
+        }
     }
 
     /// Copy every pixel back into `bytes`, four to a pixel in memory order,
@@ -230,6 +241,11 @@ impl Texture {
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut bytes[..self.w * self.h * 4])),
             );
+        }
+        if self.swapped {
+            for px in bytes[..self.w * self.h * 4].chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
         }
     }
 
@@ -286,5 +302,26 @@ impl Drop for Texture {
         if let (Some(image), Some(egl)) = (self.image, self.dev.egl.as_ref()) {
             egl.destroy(image);
         }
+    }
+}
+
+/// Red and blue the other way round in each of `pixels`, as GL reads
+/// them out (four bytes a pixel in memory order).
+fn swap_red_blue(pixels: &mut [u32]) {
+    for px in pixels {
+        let [a, b, c, d] = px.to_ne_bytes();
+        *px = u32::from_ne_bytes([c, b, a, d]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swap_red_blue;
+
+    #[test]
+    fn read_out_pixels_get_red_and_blue_back() {
+        let mut pixels = [u32::from_ne_bytes([1, 2, 3, 4]), u32::from_ne_bytes([9, 8, 7, 6])];
+        swap_red_blue(&mut pixels);
+        assert_eq!(pixels, [u32::from_ne_bytes([3, 2, 1, 4]), u32::from_ne_bytes([7, 8, 9, 6])]);
     }
 }

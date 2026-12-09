@@ -511,6 +511,9 @@ pub(crate) enum Cover<'a> {
         origin: (i64, i64),
         corner: (usize, usize),
     },
+    /// A rectangle with rounded corners, its coverage worked out by the
+    /// GPU from its measures as the CPU works it out (`raster::fill_round`).
+    Round(crate::raster::Round),
 }
 
 /// The middle of the first texel of the shape atlas's row of every
@@ -709,15 +712,20 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
                 };
                 return batch::add(dst, fill.blend, &quad);
             }
-            Cover::Mask { .. } => {}
+            Cover::Mask { .. } | Cover::Round(_) => {}
         }
     }
     let dev = &dst.dev;
     let gl = &dev.gl;
     let Some(p) = dev.shape_program(ShapeKey {
         mode: fill_mode(fill.blend),
-        from_mask: !matches!(cover, Cover::Rect(..)),
+        from_mask: !matches!(cover, Cover::Rect(..) | Cover::Round(_)),
         hard: !fill.antialias,
+        round: match cover {
+            Cover::Round(round) if round.line > 0.0 => 2,
+            Cover::Round(_) => 1,
+            _ => 0,
+        },
         gradient: match fill.gradient.as_ref().map(|gradient| gradient.kind) {
             None => 0,
             Some(GradientKind::Linear { .. }) => 1,
@@ -795,6 +803,13 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
                 gl.uniform_2_f32(p.mask_corner.as_ref(), 0.0, 0.0);
                 gl.uniform_2_f32(p.mask_scale.as_ref(), 1.0 / cw as f32, 1.0 / ch as f32);
             }
+            Cover::Round(round) => {
+                let u = round_uniforms(&round);
+                gl.uniform_4_f32_slice(p.round_rows.as_ref(), &u[0]);
+                gl.uniform_4_f32_slice(p.round_across.as_ref(), &u[1]);
+                gl.uniform_4_f32_slice(p.round_outer.as_ref(), &u[2]);
+                gl.uniform_4_f32_slice(p.round_inner.as_ref(), &u[3]);
+            }
             Cover::Kept { origin, corner } => {
                 dev.shapes.borrow_mut().commit(gl);
                 let shapes = dev.shapes.borrow();
@@ -811,6 +826,31 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
         gl.active_texture(glow::TEXTURE0);
     }
     true
+}
+
+/// The shape shader's uniforms for `round` (see its `across`): the sub-rows
+/// and the pixel's middle from the centre, how far down each edge reaches,
+/// and each edge's measures. Everything about the shape that does not
+/// change from pixel to pixel is worked out here, once.
+fn round_uniforms(round: &crate::raster::Round) -> [[f32; 4]; 4] {
+    let (cx, cy) = round.centre;
+    let grow = round.line * 0.5;
+    // An edge grown by `grow` all round: how far down it reaches (below 0
+    // where it has no size), and across, as `raster::Round::reach` has it.
+    let edge = |grow: f64| {
+        let (hx, hy) = (round.half.0 + grow, round.half.1 + grow);
+        if hx <= 1e-4 || hy <= 1e-4 {
+            return (-1.0, [0.0; 4]);
+        }
+        let rx = (round.radii.0 + grow).clamp(0.0, hx);
+        let ry = (round.radii.1 + grow).clamp(0.0, hy);
+        let into = 1.0 / ry.max(1e-4);
+        (hy as f32, [(hx - rx) as f32, rx as f32, into as f32, ((hy - ry) * into) as f32])
+    };
+    let (outer_down, outer) = edge(grow);
+    let (inner_down, inner) = if round.line > 0.0 { edge(-grow) } else { (-1.0, [0.0; 4]) };
+    let rows = [0.125, 0.375, 0.625, 0.875].map(|s: f64| (s - cy) as f32);
+    [rows, [(0.5 - cx) as f32, outer_down, inner_down, 0.0], outer, inner]
 }
 
 /// Put a coverage mask in the device's mask texture, at its corner, and

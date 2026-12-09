@@ -48,7 +48,7 @@ impl Presenter {
         }
         let frame = self.frame.as_ref().expect("made above");
         frame.upload(buf);
-        show(&self.dev, frame, win_w, win_h)
+        show(&self.dev, frame, win_w, win_h, 0)
     }
 
     /// Put a texture the GPU drew over the whole window.
@@ -58,16 +58,20 @@ impl Presenter {
         win_w: usize,
         win_h: usize,
     ) -> Result<(), String> {
-        show(&self.dev, texture, win_w, win_h)
+        show(&self.dev, texture, win_w, win_h, 0)
     }
 }
 
-pub(crate) fn show(dev: &Device, texture: &Texture, win_w: usize, win_h: usize) -> Result<(), String> {
+/// Put `texture` over the whole window, `win_w` × `win_h`, turned
+/// `turns` quarter turns clockwise (a console's turned screen; see
+/// `state::console::turn`).
+pub(crate) fn show(dev: &Device, texture: &Texture, win_w: usize, win_h: usize, turns: u8) -> Result<(), String> {
     dev.bind_window(win_w, win_h);
     let gl = &dev.gl;
     // SAFETY: GL calls on the device's current context.
     unsafe {
         gl.use_program(Some(dev.present.program));
+        gl.uniform_1_f32(dev.present.turns.as_ref(), f32::from(turns % 4));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(texture.texture));
         dev.bind_quad();

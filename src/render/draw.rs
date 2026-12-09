@@ -13,6 +13,11 @@ pub(crate) struct GState {
     /// Kept at `f64` so `getColor` returns exactly what `setColor` was given;
     /// it narrows to `f32` only when a [`Paint`](crate::raster::Paint) is built.
     pub(crate) color: [f64; 4],
+    /// How much of what is drawn shows: every draw's alpha (its colour's,
+    /// a gradient's stops', an image's tint) is multiplied by it. As a
+    /// canvas's `globalAlpha`: a group of draws faded with no picture of
+    /// its own, where overlapping parts show through each other.
+    pub(crate) opacity: f64,
     pub(crate) line_width: f64,
     pub(crate) line_join: LineJoin,
     /// `false` is `setLineStyle("rough")`: hard, aliased edges.
@@ -31,6 +36,7 @@ impl Default for GState {
     fn default() -> Self {
         GState {
             color: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
             line_width: 1.0,
             line_join: LineJoin::Miter,
             smooth: true,
@@ -79,6 +85,14 @@ impl Renderer {
     pub fn color(&self) -> (f64, f64, f64, f64) {
         let c = self.st.color;
         (c[0], c[1], c[2], c[3])
+    }
+
+    pub fn set_opacity(&mut self, opacity: f64) {
+        self.st.opacity = if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) };
+    }
+
+    pub fn opacity(&self) -> f64 {
+        self.st.opacity
     }
 
     pub fn set_background_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
@@ -447,6 +461,11 @@ impl Renderer {
         rx: f64,
         ry: f64,
     ) -> Result<(), String> {
+        // Rounded, its coverage is worked out from its measures, whatever
+        // its size and wherever on a pixel it lands.
+        if (rx > 0.0 || ry > 0.0) && self.round(mode, x, y, w, h, rx, ry) {
+            return Ok(());
+        }
         // A small one the GPU draws is one shape from the atlas, found by
         // its size and where on a pixel it starts: a key cap, an icon's
         // tile, a pill. In pieces it was eight shapes for an outline.
@@ -468,6 +487,63 @@ impl Renderer {
             return Ok(());
         }
         self.rectangle_path(mode, x, y, w, h, rx, ry)
+    }
+
+    /// A rectangle with rounded corners filled or outlined (`mode`), its
+    /// coverage worked out from its measures (`raster::Round`) by the GPU
+    /// (`gpu_fill_round`) or else the CPU (`raster::fill_round`), not from a
+    /// path of straight pieces: its arcs are arcs, the two draw it alike,
+    /// and a moving one is never a new shape to keep. Through a transform
+    /// that only moves and scales (an outline: by as much each way), with
+    /// both radii set, as a path has them. False, with nothing drawn,
+    /// otherwise, and where a GPU is there but cannot: it is drawn as a
+    /// path.
+    #[allow(clippy::too_many_arguments)]
+    fn round(&mut self, mode: &str, x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> bool {
+        let t = self.st.transform;
+        if t.b != 0.0 || t.c != 0.0 || t.a <= 0.0 || t.d <= 0.0 {
+            return false;
+        }
+        let line = match mode {
+            "fill" => 0.0,
+            "line" if (t.a - t.d).abs() <= 1e-9 * t.a.max(t.d) && self.st.line_width > 0.0 => {
+                self.st.line_width * t.a
+            }
+            _ => return false,
+        };
+        let (x, w) = if w < 0.0 { (x + w, -w) } else { (x, w) };
+        let (y, h) = if h < 0.0 { (y + h, -h) } else { (y, h) };
+        // The same clamping `rounded_rect_path_into` does: a radius only
+        // counts when both are set.
+        let (rx, ry) = (rx.abs().min(w * 0.5), ry.abs().min(h * 0.5));
+        if rx <= 0.0 || ry <= 0.0 || !(x + y + w + h).is_finite() {
+            return false;
+        }
+        let round = raster::Round {
+            centre: t.apply(x + w * 0.5, y + h * 0.5),
+            half: (w * 0.5 * t.a, h * 0.5 * t.d),
+            radii: (rx * t.a, ry * t.d),
+            line,
+        };
+        let paint = self.paint();
+        if self.on_gpu() {
+            // Where the GPU cannot (a shader too long for the chip, a
+            // scissor on parts of pixels), the way it drew before: its target
+            // stays on the GPU, not brought back for the CPU to draw on.
+            return self.gpu_fill_round(&paint, &round);
+        }
+        self.touch_cpu(self.which_target());
+        let Renderer {
+            screen,
+            screen_dirty,
+            canvases,
+            target,
+            scratch,
+            ..
+        } = self;
+        let surf = surface_of(screen, screen_dirty, canvases, *target);
+        raster::fill_round(surf, &round, &paint, &mut scratch.fill);
+        true
     }
 
     /// Draw the closed shape `build` makes the outline of, which is wholly
@@ -493,15 +569,24 @@ impl Renderer {
         // through a transform that moves and scales.
         let simple = self.on_gpu() && t.b == 0.0 && t.c == 0.0 && t.a > 0.0 && t.d > 0.0;
         let named = line.filter(|_| simple).map(|line| {
-            // On a grid of 256ths of a pixel, as outlines are told apart.
+            // Measures on a grid of 256ths of a pixel, as outlines are told
+            // apart. Where on its pixel it starts, on a grid of quarters: a
+            // shape that moves (a page of icons under a finger, a card
+            // sliding) lands on a new 256th nearly every frame, and each
+            // was a shape worked out anew on the processor, and kept, until
+            // the atlas filled and started again, glyphs and all. In
+            // quarters it is at most sixteen, and a quarter of a pixel off
+            // is not seen: the place, in quarters, is its pixel (the anchor)
+            // and which quarter of it.
             let grid = |v: f64| (v * 256.0).round() as i64 as u64;
             let (px, py) = t.apply(at.0, at.1);
-            let anchor = (px.floor(), py.floor());
+            let (qx, qy) = ((px * 4.0).round() as i64, (py * 4.0).round() as i64);
+            let anchor = (qx.div_euclid(4) as f64, qy.div_euclid(4) as f64);
             let mix = |hash: u64, value: u64| {
                 (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95)
             };
             let mut hash = mix(kind, u64::from(line));
-            for value in [grid(px - anchor.0), grid(py - anchor.1), t.a.to_bits(), t.d.to_bits()] {
+            for value in [qx.rem_euclid(4) as u64, qy.rem_euclid(4) as u64, t.a.to_bits(), t.d.to_bits()] {
                 hash = mix(hash, value);
             }
             for &measure in dims {
@@ -763,6 +848,12 @@ impl Renderer {
         ry: f64,
         segments: Option<i64>,
     ) -> Result<(), String> {
+        // Smooth (no number of sides asked for), it is a rectangle rounded
+        // all the way.
+        let (ax, ay) = (rx.abs(), ry.abs());
+        if segments.is_none() && self.round(mode, x - ax, y - ay, 2.0 * ax, 2.0 * ay, rx, ry) {
+            return Ok(());
+        }
         let segs = match segments {
             Some(n) if n >= 3 => n as usize,
             Some(n) => return Err(format!("segment count must be at least 3, got {n}")),

@@ -13,6 +13,8 @@
 mod canvas;
 mod draw;
 mod mirror;
+#[cfg(target_os = "linux")]
+mod outside;
 mod pixels;
 mod scratch;
 mod shader;
@@ -84,6 +86,10 @@ pub struct Renderer {
     /// Runs of text drawn once on the GPU and not yet kept whole: see
     /// `Renderer::gpu_text_kept`.
     pub(crate) runs_seen: std::collections::HashSet<u64>,
+    /// The shared memory images made from memory are copied from, by
+    /// canvas index (see `outside`).
+    #[cfg(target_os = "linux")]
+    pub(crate) outside: std::collections::HashMap<usize, outside::Mapping>,
 }
 
 impl Renderer {
@@ -111,6 +117,8 @@ impl Renderer {
             kept_whole: None,
             piece: None,
             runs_seen: std::collections::HashSet::new(),
+            #[cfg(target_os = "linux")]
+            outside: std::collections::HashMap::new(),
         }
     }
 

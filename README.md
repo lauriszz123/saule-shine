@@ -305,6 +305,9 @@ is all a game loop reading held keys needs.
 
 **Density** — `getScale()`
 
+**Screen** — `setScreenPower(on)`: on the bare screen, turn it off (panel and
+light powered down) or on again; false in a window
+
 ### Shaders
 
 Shine draws images, shapes and text. An effect on top of those (a blur, a

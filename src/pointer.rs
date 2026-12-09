@@ -9,6 +9,7 @@
 //! desktop, that desktop moves the pointer.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use saule_sdk::saule_export;
 
@@ -360,4 +361,30 @@ mod cursor_tests {
         }
         assert_eq!(Cursor::named("sideways"), None);
     }
+}
+
+/// Whether the pointer is a finger: the last press or move came from a
+/// touchscreen. On the bare screen the input says so; in a window on a
+/// display server, the server does (with each button). While it is, the
+/// pointer is not drawn: a finger needs no arrow.
+static TOUCHING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn touching() -> bool {
+    TOUCHING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_touching(touching: bool) {
+    let was = TOUCHING.swap(touching, Ordering::Relaxed);
+    if was != touching && std::env::var_os("SHINE_TRACE_FRAMES").is_some() {
+        let by = if touching { "a finger" } else { "a mouse or touchpad" };
+        eprintln!("shine {}: the pointer is now {by}", std::process::id());
+    }
+}
+
+/// `Mouse.isTouch()` — whether the pointer is a finger on a touchscreen:
+/// the last press or move came from one. A drag that would select with a
+/// mouse can scroll with a finger.
+#[saule_export(class = "Mouse", name = "isTouch")]
+fn mouse_is_touch() -> bool {
+    touching()
 }

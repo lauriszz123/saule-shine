@@ -38,6 +38,29 @@ pub(crate) fn window_create(
 }
 
 /// `Window.setTitle(title)` — change the title bar text.
+/// `Window.setScreenPower(on)` — turn the screen itself off (its panel
+/// and light powered down, as a phone's power button does) or on again,
+/// for a program that draws on the bare screen. Frames drawn while it is
+/// off are not shown. Returns false where there is no screen of its own
+/// to turn off (a window on a desktop or in a display server), or the
+/// driver cannot.
+#[saule_export(class = "Window", name = "setScreenPower")]
+fn window_set_screen_power(on: bool) -> Result<bool, String> {
+    state::with(|e| e.set_screen_power(on))
+}
+
+/// `Window.setRotation(turns)` — turn the picture `turns` quarter turns
+/// clockwise on the screen (0 to 3): a tablet held on its side, or the
+/// other way up. The program then draws at the size the screen is turned
+/// to (`Graphics.getWidth` and `getHeight` swap for one or three turns,
+/// as on a resize), and touches come turned back into its place. Returns
+/// false where there is no screen of its own to turn (a window on a
+/// desktop or in a display server).
+#[saule_export(class = "Window", name = "setRotation")]
+fn window_set_rotation(turns: i64) -> Result<bool, String> {
+    state::with(|e| e.set_rotation(turns.rem_euclid(4) as u8))
+}
+
 #[saule_export(class = "Window", name = "setTitle")]
 fn window_set_title(title: String) -> Result<(), String> {
     state::with(|e| e.set_title(&title))
@@ -244,6 +267,19 @@ fn window_get_size() -> Result<(i64, i64), String> {
     Ok((w as i64, h as i64))
 }
 
+/// `Window.getInsets()` — how far in from each edge the window's content is
+/// to keep, as four values in the units of `Window.getSize()`:
+/// `local top, right, bottom, left = Window.getInsets()`. The strip
+/// outside is drawn over by the display server the window is shown in (a
+/// tablet's status bar over the top of an app): what the app puts there
+/// is behind it, so its background, not its buttons or text. Zero
+/// everywhere but inside a Saule display server that says otherwise
+/// (`Compositor.setInsets`).
+#[saule_export(class = "Window", name = "getInsets")]
+fn window_get_insets() -> Result<(f64, f64, f64, f64), String> {
+    state::with(|e| e.insets())
+}
+
 /// `Window.setQuitOnEscape(enable)` — whether holding Escape ends the loop.
 ///
 /// **Off by default, unlike Love2D.** Escape is how an application dismisses a
@@ -283,11 +319,27 @@ fn window_set_target_fps(fps: i64) -> Result<(), String> {
 /// it. Anywhere else it is `Graphics.present()`, which paces the frame as
 /// it always did. Something drawn since the last present is presented
 /// either way.
+///
+/// `wake`, if given, is more file descriptors to wake for, on the bare
+/// screen: a program that answers calls from other processes passes its
+/// sockets (Saule's `Looper.fds()`), so that a call is answered at once
+/// rather than when the wait is up. A window on a display server ignores
+/// them.
 #[saule_export(class = "Window", name = "waitEvents")]
-fn window_wait_events(seconds: f64) -> Result<(), String> {
+fn window_wait_events(seconds: f64, wake: Option<saule_sdk::types::STable<i64>>) -> Result<(), String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err("Window.waitEvents: the time must be a non-negative number".into());
     }
+    let mut fds = Vec::new();
+    if let Some(wake) = wake {
+        for value in wake.to_vec()? {
+            match value.as_int() {
+                Some(fd) if (0..=i64::from(i32::MAX)).contains(&fd) => fds.push(fd as i32),
+                _ => return Err("Window.waitEvents: `wake` must hold file descriptors".into()),
+            }
+        }
+    }
+    state::set_wake_fds(fds);
     let timeout = std::time::Duration::from_secs_f64(seconds.min(1.0));
     state::with(|e| {
         state::flush_releases(&mut e.r);

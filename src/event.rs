@@ -73,6 +73,13 @@ pub enum Event {
         dx: f64,
         dy: f64,
     },
+    /// Two fingers on a touchscreen drawn apart (`scale` above 1) or
+    /// together since the last, about `x`, `y`: a pinch, to zoom.
+    Zoomed {
+        scale: f64,
+        x: f64,
+        y: f64,
+    },
     /// The pointer came over the window. A hover highlight that only ever sees
     /// motion events has no other way to know it should light up.
     MouseEntered {
@@ -109,6 +116,7 @@ impl Event {
             Event::MouseEntered { .. } => "mouseEntered",
             Event::MouseLeft => "mouseLeft",
             Event::WheelMoved { .. } => "wheelMoved",
+            Event::Zoomed { .. } => "zoomed",
             Event::Resized { .. } => "resized",
             Event::FocusChanged(_) => "focusChanged",
             Event::Closed => "closed",
@@ -167,6 +175,11 @@ impl Event {
             Event::WheelMoved { dx, dy } => {
                 out.push(SValue::from(*dx))?;
                 out.push(SValue::from(*dy))?;
+            }
+            Event::Zoomed { scale, x, y } => {
+                out.push(SValue::from(*scale))?;
+                out.push(SValue::from(*x))?;
+                out.push(SValue::from(*y))?;
             }
             Event::Resized { width, height } => {
                 out.push(SValue::from(*width))?;

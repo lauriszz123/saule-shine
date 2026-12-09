@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use minifb::{InputCallback, Key};
 
+use super::fingers::{self, Fingers};
 use super::keymap;
 use super::touchpad::{self, Pad, Shape, Tap};
 use crate::devices::{self, Found, Kind};
@@ -73,6 +74,7 @@ const BTN_MIDDLE: u16 = 0x112;
 const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOOL_QUINTTAP: u16 = 0x148;
 const BTN_TOUCH: u16 = 0x14a;
+const BTN_TOOL_PEN: u16 = 0x140;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
@@ -160,6 +162,14 @@ struct Device {
     /// axes, from the moment it was opened (see [`whole_position`]).
     at: (i32, i32),
     touching: bool,
+    /// A touchscreen that says where each finger is (`ABS_MT_*`) but not
+    /// where the touch as a whole is (`ABS_X`, `ABS_Y`): its first
+    /// finger's place is the touch's. Which finger its events are of now.
+    fingers_only: bool,
+    slot: i32,
+    /// A touchscreen that says where each finger is: followed finger by
+    /// finger (see `fingers`), its `ABS_X`, `ABS_Y` and `BTN_TOUCH` not.
+    fingers: Option<Fingers>,
     /// Touchpads: the fingers on it, and what they come to.
     pad: Option<Pad>,
     /// Touchpads: the button a press of the pad itself went down as.
@@ -219,7 +229,19 @@ impl Device {
         let has = |bits: &[u8], code: u16| bits[code as usize / 8] & (1 << (code % 8)) != 0;
 
         let mut pad = None;
-        let pointer = if has(&abs_bits, ABS_X) && has(&abs_bits, ABS_Y) {
+        // A screen that only says where each finger is: a virtual
+        // machine's touchscreen (virtio), and some on the I2C bus.
+        let fingers_only = !(has(&abs_bits, ABS_X) && has(&abs_bits, ABS_Y))
+            && has(&abs_bits, ABS_MT_POSITION_X)
+            && has(&abs_bits, ABS_MT_POSITION_Y)
+            && has(&key_bits, BTN_TOUCH)
+            && !has(&key_bits, BTN_TOOL_FINGER);
+        let (axis_x, axis_y) = if fingers_only {
+            (ABS_MT_POSITION_X, ABS_MT_POSITION_Y)
+        } else {
+            (ABS_X, ABS_Y)
+        };
+        let pointer = if fingers_only || has(&abs_bits, ABS_X) && has(&abs_bits, ABS_Y) {
             // An axis's least and most, and its units a millimetre.
             let axis = |axis| {
                 let mut info = AbsInfo::default();
@@ -248,7 +270,7 @@ impl Device {
                 }));
                 Pointer::Touchpad { x: across.0, y: down.0 }
             } else {
-                Pointer::Absolute { x: axis(ABS_X).0, y: axis(ABS_Y).0 }
+                Pointer::Absolute { x: axis(axis_x).0, y: axis(axis_y).0 }
             }
         } else {
             Pointer::Relative
@@ -263,15 +285,24 @@ impl Device {
                     unsafe { libc::ioctl(fd, eviocgabs(axis), &mut info) };
                     info.value
                 };
-                (now(ABS_X), now(ABS_Y))
+                (now(axis_x), now(axis_y))
             }
             _ => (0, 0),
         };
 
         let kind = match pointer {
             Pointer::Touchpad { .. } => Some(Kind::Touchpad),
-            // A screen is touched; anything else that says where it is has
-            // buttons of its own.
+            // A screen is touched, and says where each finger is (some
+            // also say they have a left button: a virtual machine's);
+            // anything else that says where it is has buttons of its own,
+            // or a pen.
+            Pointer::Absolute { .. }
+                if has(&key_bits, BTN_TOUCH)
+                    && has(&abs_bits, ABS_MT_POSITION_X)
+                    && !has(&key_bits, BTN_TOOL_PEN) =>
+            {
+                Some(Kind::Touchscreen)
+            }
             Pointer::Absolute { .. } if has(&key_bits, BTN_LEFT) => Some(Kind::Tablet),
             Pointer::Absolute { .. } => Some(Kind::Touchscreen),
             Pointer::Relative
@@ -302,6 +333,14 @@ impl Device {
             abs: (None, None),
             at,
             touching: false,
+            fingers_only,
+            slot: 0,
+            fingers: (kind == Some(Kind::Touchscreen)
+                && has(&abs_bits, fingers::ABS_MT_SLOT)
+                && has(&abs_bits, fingers::ABS_MT_TRACKING_ID)
+                && has(&abs_bits, fingers::ABS_MT_POSITION_X)
+                && has(&abs_bits, fingers::ABS_MT_POSITION_Y))
+            .then(Fingers::new),
             pad,
             pad_button: 0,
             rel: (0, 0),
@@ -317,14 +356,23 @@ pub(super) struct Input {
     /// When input was last taken in: how long a scroll that is carrying
     /// on has carried on since.
     last_pump: Instant,
-    /// The screen size: the pointer stays inside it.
+    /// The screen size, as the program has it (turned with the screen):
+    /// the pointer stays inside it.
     bounds: (f64, f64),
+    /// The panel's own size, and the quarter turns the picture is turned
+    /// on it: a touch is on the panel, and turned back (`turn`).
+    panel: (f64, f64),
+    turns: u8,
     pub(super) pos: (f64, f64),
     pub(super) buttons: crate::state::input::Buttons,
     /// Wheel movement in notches since the last pump started.
     pub(super) wheel: (f64, f64),
     /// Taken in during the current pump, becoming [`Input::wheel`] at its end.
     wheel_acc: (f64, f64),
+    /// Two fingers drawn apart (above 1) or together since the last pump
+    /// started, and about where; taken in as `zoom_acc`.
+    pub(super) zoom: Option<(f64, (f64, f64))>,
+    zoom_acc: Option<(f64, (f64, f64))>,
     held: Vec<Key>,
     /// Linux codes of the modifiers held, for text and Ctrl-Alt-Del.
     shift: [bool; 2],
@@ -358,11 +406,15 @@ impl Input {
             last_scan: Instant::now(),
             last_pump: Instant::now(),
             bounds,
+            panel: bounds,
+            turns: 0,
             // The pointer starts in the middle of the screen.
             pos: (bounds.0 / 2.0, bounds.1 / 2.0),
             buttons: Default::default(),
             wheel: (0.0, 0.0),
             wheel_acc: (0.0, 0.0),
+            zoom: None,
+            zoom_acc: None,
             held: Vec::new(),
             shift: [false; 2],
             ctrl: [false; 2],
@@ -476,6 +528,22 @@ impl Input {
             self.buttons.set(0, true);
             self.drag = Some(true);
         }
+        // A finger's press that waited for the let-go before it to be seen.
+        if self.tap.is_none() && self.buttons.settled(0) {
+            for i in 0..self.devices.len() {
+                let Some(due) = self.devices[i].fingers.as_mut().and_then(Fingers::due) else {
+                    continue;
+                };
+                self.pos = self.screen_point(i, due.at);
+                crate::pointer::set_touching(true);
+                self.buttons.set(0, true);
+                if !due.held {
+                    self.tap = Some((0, Instant::now() + TAP_HELD));
+                }
+                self.happened += 1;
+                break;
+            }
+        }
 
         let mut events = Vec::new();
         let mut gone = Vec::new();
@@ -549,6 +617,10 @@ impl Input {
 
         self.wheel = self.wheel_acc;
         self.wheel_acc = (0.0, 0.0);
+        self.zoom = self.zoom_acc.take();
+        if self.zoom.is_some() {
+            self.happened += 1;
+        }
         if self.wheel != (0.0, 0.0) {
             self.happened += 1;
         }
@@ -585,10 +657,21 @@ impl Input {
             },
             EV_ABS => {
                 let d = &mut self.devices[device];
+                if let Some(fingers) = &mut d.fingers {
+                    fingers.axis(code, value);
+                    return;
+                }
                 match (&mut d.pad, code) {
                     (Some(pad), _) => pad.axis(code, value),
-                    (None, ABS_X) => d.abs.0 = Some(value),
-                    (None, ABS_Y) => d.abs.1 = Some(value),
+                    (None, ABS_MT_SLOT) if d.fingers_only => d.slot = value,
+                    (None, ABS_MT_POSITION_X) if d.fingers_only && d.slot == 0 => {
+                        d.abs.0 = Some(value)
+                    }
+                    (None, ABS_MT_POSITION_Y) if d.fingers_only && d.slot == 0 => {
+                        d.abs.1 = Some(value)
+                    }
+                    (None, ABS_X) if !d.fingers_only => d.abs.0 = Some(value),
+                    (None, ABS_Y) if !d.fingers_only => d.abs.1 = Some(value),
                     _ => {}
                 }
             }
@@ -599,6 +682,11 @@ impl Input {
     /// A touchpad's report has ended: move the pointer, or scroll, by
     /// what its fingers did in it.
     fn report(&mut self, device: usize, at: f64) {
+        if let Some(fingers) = &mut self.devices[device].fingers {
+            let done = fingers.report();
+            self.fingers_did(device, done);
+            return;
+        }
         let bounds = self.bounds;
         let d = &mut self.devices[device];
         let (dx, dy) = std::mem::take(&mut d.rel);
@@ -660,12 +748,50 @@ impl Input {
         }
     }
 
+    /// What a report of a screen's fingers came to, done.
+    fn fingers_did(&mut self, device: usize, done: fingers::Report) {
+        if done.release {
+            self.buttons.set(0, false);
+        }
+        if let Some(at) = done.to {
+            self.pos = self.screen_point(device, at);
+        }
+        if done.press {
+            crate::pointer::set_touching(true);
+            self.buttons.set(0, true);
+        }
+        if let Some((by, about)) = done.zoom {
+            let about = self.screen_point(device, about);
+            let before = self.zoom_acc.map_or(1.0, |(b, _)| b);
+            self.zoom_acc = Some((before * by, about));
+        }
+    }
+
+    /// Where on the (turned) screen a point is that `device` gives on its
+    /// own axes.
+    fn screen_point(&self, device: usize, (x, y): (i32, i32)) -> (f64, f64) {
+        let Pointer::Absolute { x: across, y: down } = self.devices[device].pointer else {
+            return self.pos;
+        };
+        let scale = |v: i32, (lo, hi): (i32, i32), size: f64| {
+            ((v - lo) as f64 / (hi - lo) as f64 * (size - 1.0)).clamp(0.0, size - 1.0)
+        };
+        let panel = self.panel;
+        let on_panel = (scale(x, across, panel.0), scale(y, down, panel.1));
+        super::turn::from_panel(on_panel, panel, self.turns)
+    }
+
     fn apply_absolute(&mut self, i: usize) {
         let bounds = self.bounds;
         let d = &mut self.devices[i];
         let (ax, ay) = std::mem::take(&mut d.abs);
         if ax.is_none() && ay.is_none() {
             return;
+        }
+        // A finger on the screen, or a tablet's pen or a virtual
+        // machine's pointer, which are pointers.
+        if !matches!(d.pointer, Pointer::Touchpad { .. }) {
+            crate::pointer::set_touching(d.found.as_ref().is_some_and(|f| f.kind == Kind::Touchscreen));
         }
         match d.pointer {
             Pointer::Relative => {}
@@ -674,14 +800,34 @@ impl Input {
                     (v - lo) as f64 / (hi - lo) as f64 * (size - 1.0)
                 };
                 let (ax, ay) = whole_position(&mut d.at, (ax, ay));
-                self.pos = (scale(ax, x, bounds.0), scale(ay, y, bounds.1));
+                let panel = self.panel;
+                let on_panel = (scale(ax, x, panel.0), scale(ay, y, panel.1));
+                self.pos = super::turn::from_panel(on_panel, panel, self.turns);
+                let _ = bounds;
                 self.clamp();
             }
             Pointer::Touchpad { .. } => {}
         }
     }
 
+    /// The screen turned `turns` quarter turns on a panel `panel` big:
+    /// the pointer kept where it was on the panel.
+    pub(super) fn turn(&mut self, panel: (usize, usize), turns: u8) {
+        let panel = (panel.0 as f64, panel.1 as f64);
+        let there = super::turn::to_panel(self.pos, self.panel, self.turns);
+        self.panel = panel;
+        self.turns = turns;
+        let (w, h) = super::turn::turned_size((panel.0 as usize, panel.1 as usize), turns);
+        self.bounds = (w as f64, h as f64);
+        self.pos = super::turn::from_panel(there, panel, turns);
+        self.clamp();
+    }
+
     fn move_by(&mut self, dx: f64, dy: f64) {
+        // A mouse or a touchpad moved it: the pointer is shown again.
+        if dx != 0.0 || dy != 0.0 {
+            crate::pointer::set_touching(false);
+        }
         self.pos.0 += dx;
         self.pos.1 += dy;
         self.clamp();
@@ -750,8 +896,28 @@ impl Input {
                             _ => {}
                         }
                     }
+                    // A screen followed finger by finger: its fingers
+                    // press (`fingers_did`). The touch over is every
+                    // finger up, whether or not each said so (a virtual
+                    // machine's do not).
+                    (None, Pointer::Absolute { .. }) if d.fingers.is_some() => {
+                        if let Some(fingers) = &mut d.fingers {
+                            if down {
+                                fingers.touched();
+                            } else {
+                                fingers.all_up();
+                            }
+                        }
+                    }
                     // A touchscreen's touch is its click.
-                    (None, Pointer::Absolute { .. }) => self.buttons.set(0, down),
+                    (None, Pointer::Absolute { .. }) => {
+                        if down {
+                            crate::pointer::set_touching(
+                                d.found.as_ref().is_some_and(|f| f.kind == Kind::Touchscreen),
+                            );
+                        }
+                        self.buttons.set(0, down)
+                    }
                     _ => {}
                 }
             }

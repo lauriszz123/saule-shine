@@ -93,6 +93,23 @@ impl Drop for Engine {
 }
 
 thread_local! {
+    /// More descriptors for the next wait to end on (`Window.waitEvents`'s
+    /// `wake`): a program's own sockets.
+    static WAKE_FDS: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Wake the next waits for input on `fds` too.
+pub(crate) fn set_wake_fds(fds: Vec<i32>) {
+    WAKE_FDS.with(|w| *w.borrow_mut() = fds);
+}
+
+/// The descriptors a wait for input also ends on.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn wake_fds() -> Vec<i32> {
+    WAKE_FDS.with(|w| w.borrow().clone())
+}
+
+thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 

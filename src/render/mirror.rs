@@ -152,6 +152,8 @@ impl Renderer {
 
     /// A canvas slot is free again: its texture goes with it.
     pub(crate) fn forget_canvas(&mut self, idx: usize) {
+        #[cfg(target_os = "linux")]
+        self.outside.remove(&idx);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.canvases.remove(&idx);
         }
@@ -288,19 +290,21 @@ impl Renderer {
     /// new size), and is made into textures then; the frames after it only
     /// say which of the two is ready. No pixel is copied: image `idx` simply
     /// is that buffer from now on, until the app sends pixels again.
+    /// `foreign`: buffers not made by Shine (see `gpu::dmabuf::import`).
     #[cfg(target_os = "linux")]
     pub(crate) fn show_shared_frame(
         &mut self,
         idx: usize,
         buffers: Option<(&[gpu::dmabuf::DmaBuf], usize, usize)>,
         index: usize,
+        foreign: bool,
     ) -> Result<(), String> {
         let gpu = self.gpu.as_mut().ok_or("not drawing on the GPU")?;
         let mirror = gpu.canvases.entry(idx).or_default();
         if let Some((buffers, w, h)) = buffers {
             let textures = buffers
                 .iter()
-                .map(|buffer| gpu::dmabuf::import(&gpu.dev, buffer, w, h))
+                .map(|buffer| gpu::dmabuf::import(&gpu.dev, buffer, w, h, foreign))
                 .collect::<Result<Vec<_>, _>>()?;
             if textures.is_empty() {
                 return Err("no shared buffers".into());
@@ -548,6 +552,103 @@ impl Renderer {
             }
         }
         self.scratch.mask = mask;
+        self.touched_gpu(target);
+        true
+    }
+
+    /// Fill (or outline) `round` on the GPU, which works out its coverage
+    /// itself (`gpu::Cover::Round`): nothing goes through the CPU's filler
+    /// or the shape atlas, wherever on a pixel it lands. `false`, with
+    /// nothing drawn, where the GPU cannot: the CPU then draws it.
+    pub(crate) fn gpu_fill_round(&mut self, paint: &Paint, round: &crate::raster::Round) -> bool {
+        let crate::raster::Round { centre, half, line, .. } = *round;
+        if !self.on_gpu() || !gpu::can_fill(paint.blend) {
+            return false;
+        }
+        let (w, h) = self.target_size();
+        let clip = paint.clip.intersect(&Rect::surface(w, h));
+        // The pixels it may touch: its box, out to half the line and a
+        // pixel more for the edge's softening.
+        let reach = line * 0.5 + 1.0;
+        let whole = Rect {
+            x0: centre.0 - half.0 - reach,
+            y0: centre.1 - half.1 - reach,
+            x1: centre.0 + half.0 + reach,
+            y1: centre.1 + half.1 + reach,
+        };
+        // A scissor edge on part of a pixel that cuts the shape: the GPU's
+        // scissor is in whole pixels, so that cut is the filler's to make.
+        let on_pixel = |v: f64| v.fract() == 0.0;
+        if (whole.x0 < clip.x0 && !on_pixel(clip.x0))
+            || (whole.y0 < clip.y0 && !on_pixel(clip.y0))
+            || (whole.x1 > clip.x1 && !on_pixel(clip.x1))
+            || (whole.y1 > clip.y1 && !on_pixel(clip.y1))
+        {
+            return false;
+        }
+        let shape = whole.intersect(&clip);
+        if shape.is_empty() {
+            return true;
+        }
+        let (x0, y0, x1, y1) = shape.pixel_bounds(w, h);
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        let target = self.which_target();
+        self.prepare_target(target);
+        if self.sync_gpu(target, false).is_err() {
+            return false;
+        }
+        let Some(texture) = self.texture(target) else {
+            return false;
+        };
+        let fill = |area: gpu::Clip| gpu::Fill {
+            colour: paint.color,
+            gradient: paint.gradient,
+            antialias: paint.antialias,
+            blend: paint.blend,
+            area,
+        };
+        // Its middle, the whole pixels no edge passes through, is not the
+        // shape shader's to work out pixel by pixel: on a chip like Intel's
+        // third generation that is some thirty steps for every pixel of a
+        // panel the size of the screen. It is filled as a plain rectangle
+        // (an outline's: not at all) and the shader runs on the bands round
+        // it. A small shape is drawn whole, in one draw.
+        let middle = round.middle();
+        let (mx0, my0) = (middle.x0.ceil().max(x0 as f64) as usize, middle.y0.ceil().max(y0 as f64) as usize);
+        let (mx1, my1) = (middle.x1.floor().min(x1 as f64), middle.y1.floor().min(y1 as f64));
+        let (mx1, my1) = (mx1.max(mx0 as f64) as usize, my1.max(my0 as f64) as usize);
+        let split = (mx1 - mx0) * (my1 - my0) >= 1024;
+        let bands = if split {
+            vec![
+                gpu::Clip { x0, y0, x1, y1: my0 },
+                gpu::Clip { x0, y0: my1, x1, y1 },
+                gpu::Clip { x0, y0: my0, x1: mx0, y1: my1 },
+                gpu::Clip { x0: mx1, y0: my0, x1, y1: my1 },
+            ]
+        } else {
+            vec![gpu::Clip { x0, y0, x1, y1 }]
+        };
+        let mut drawn = false;
+        for band in bands {
+            if band.x0 >= band.x1 || band.y0 >= band.y1 {
+                continue;
+            }
+            if !gpu::fill(texture, &fill(band), gpu::Cover::Round(*round)) {
+                // The shader runs or does not, the first time as every time.
+                debug_assert!(!drawn);
+                return false;
+            }
+            drawn = true;
+        }
+        if split && line == 0.0 {
+            let inside = gpu::Clip { x0: mx0, y0: my0, x1: mx1, y1: my1 };
+            let rect = gpu::Cover::Rect(mx0 as f64, my0 as f64, mx1 as f64, my1 as f64);
+            if !gpu::fill(texture, &fill(inside), rect) {
+                gpu::fill(texture, &fill(inside), gpu::Cover::Round(*round));
+            }
+        }
         self.touched_gpu(target);
         true
     }

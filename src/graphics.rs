@@ -272,6 +272,23 @@ fn graphics_get_color() -> Result<(f64, f64, f64, f64), String> {
     state::draw(|gfx| gfx.color())
 }
 
+/// `Graphics.setOpacity(a)` — how much of everything drawn from now on
+/// shows, `0.0..=1.0`: each draw's alpha is multiplied by it (its colour's,
+/// an image's, a gradient's). A group of draws faded without drawing it
+/// into a canvas first; where its parts overlap they show through each
+/// other, as they would not faded as one picture. Saved by `push("all")`.
+#[saule_export(class = "Graphics", name = "setOpacity")]
+fn graphics_set_opacity(opacity: f64) -> Result<(), String> {
+    state::draw(|gfx| gfx.set_opacity(opacity))?;
+    Ok(())
+}
+
+/// `Graphics.getOpacity()` — what `setOpacity` was last given; 1 at first.
+#[saule_export(class = "Graphics", name = "getOpacity")]
+fn graphics_get_opacity() -> Result<f64, String> {
+    state::draw(|gfx| gfx.opacity())
+}
+
 /// `Graphics.setBackgroundColor(r, g, b [, a])` — the colour `clear()` uses
 /// when called with no arguments.
 #[saule_export(class = "Graphics", name = "setBackgroundColor")]

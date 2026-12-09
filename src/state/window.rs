@@ -79,6 +79,12 @@ impl Engine {
         (self.r.screen.w, self.r.screen.h)
     }
 
+    /// How far in from each edge the content keeps, as the display server
+    /// last said (`Window.getInsets`).
+    pub fn insets(&self) -> (f64, f64, f64, f64) {
+        self.backend.insets()
+    }
+
     /// The DPI scale factor, refreshed every `pollEvents`.
     pub fn dpi_scale(&self) -> f64 {
         self.scale
@@ -146,6 +152,14 @@ impl Engine {
         }
 
         resized
+    }
+
+    pub fn set_screen_power(&mut self, on: bool) -> bool {
+        self.backend.set_screen_power(on)
+    }
+
+    pub fn set_rotation(&mut self, turns: u8) -> bool {
+        self.backend.set_rotation(turns)
     }
 
     pub fn text_input(&mut self, wanted: bool) {

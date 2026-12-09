@@ -60,6 +60,29 @@ const EGL_NONE: i32 = 0x3038;
 /// `DRM_FORMAT_MOD_INVALID`: no modifier said, the driver's own layout.
 const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
+/// The same four bytes a pixel, red and blue the other way round:
+/// ARGB8888 for ABGR8888, XRGB8888 for XBGR8888, and back.
+///
+/// Shine's textures keep a pixel's blue where GL reads red (the shaders
+/// sample `.bgra`; a frame is swapped back as it is shown). So a texture
+/// EGL calls ABGR8888 holds, in truth, ARGB8888, and is shared as that;
+/// and a buffer shared in, of any process (Shine's or a Wayland app's), is
+/// taken in under the swapped format, which puts its channels where
+/// Shine's own are. A format not in the list is left as it is.
+pub(crate) fn red_blue_swapped(fourcc: u32) -> u32 {
+    const PAIRS: [(&[u8; 4], &[u8; 4]); 2] = [(b"AR24", b"AB24"), (b"XR24", b"XB24")];
+    for (a, b) in PAIRS {
+        let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));
+        if fourcc == a {
+            return b;
+        }
+        if fourcc == b {
+            return a;
+        }
+    }
+    fourcc
+}
+
 impl Egl {
     /// The calls, if the device's display is EGL and has them. Exporting
     /// may still be missing (`can_export`): a server only needs to import.
@@ -138,7 +161,7 @@ pub(crate) fn export(dev: &Device, texture: &Texture) -> Option<DmaBuf> {
         }
         Some(DmaBuf {
             fd: OwnedFd::from_raw_fd(fd),
-            fourcc: fourcc as u32,
+            fourcc: red_blue_swapped(fourcc as u32),
             stride: stride as u32,
             offset: offset as u32,
             modifier,
@@ -147,16 +170,29 @@ pub(crate) fn export(dev: &Device, texture: &Texture) -> Option<DmaBuf> {
 }
 
 /// A texture on `dev` over a buffer another process shared, `w` × `h`.
-pub(crate) fn import(dev: &std::rc::Rc<Device>, buf: &DmaBuf, w: usize, h: usize) -> Result<Texture, String> {
+///
+/// `foreign`: a buffer not made by Shine (a web engine's, a Wayland
+/// app's), whose format says what its bytes are. Taken in under the
+/// swapped format, as Shine's own are, it would ask the driver to read
+/// the same bytes as another format, which not every driver does (QEMU's
+/// virgl keeps the buffer's own, and the picture came out with red and
+/// blue swapped). So it is taken in as it is, and red and blue are put
+/// where Shine's are by the texture's swizzle, where GL has one (ES 3.0,
+/// GL 3.3); without, as Shine's own. A buffer of Shine's is made of a
+/// texture in Shine's order and is shared as that (see `export`): the
+/// swapped format is its own, nothing is read differently.
+pub(crate) fn import(dev: &std::rc::Rc<Device>, buf: &DmaBuf, w: usize, h: usize, foreign: bool) -> Result<Texture, String> {
     use std::os::fd::AsRawFd;
     let egl = dev.egl.as_ref().ok_or("no EGL to import with")?;
+    let swizzled = foreign && can_swizzle(&dev.gl) && red_blue_swapped(buf.fourcc) != buf.fourcc;
+    let fourcc = if swizzled { buf.fourcc } else { red_blue_swapped(buf.fourcc) };
     let mut attributes = vec![
         EGL_WIDTH,
         w as i32,
         EGL_HEIGHT,
         h as i32,
         EGL_LINUX_DRM_FOURCC_EXT,
-        buf.fourcc as i32,
+        fourcc as i32,
         EGL_DMA_BUF_PLANE0_FD_EXT,
         buf.fd.as_raw_fd(),
         EGL_DMA_BUF_PLANE0_OFFSET_EXT,
@@ -203,6 +239,34 @@ pub(crate) fn import(dev: &std::rc::Rc<Device>, buf: &DmaBuf, w: usize, h: usize
             egl.destroy(image);
             return Err("the GPU won't make a texture of the app's buffer".into());
         }
-        Ok(Texture::wrap(dev, texture, w, h, Some(image)))
+        if swizzled {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_R, glow::BLUE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_B, glow::RED as i32);
+        }
+        let mut made = Texture::wrap(dev, texture, w, h, Some(image));
+        made.swapped = swizzled;
+        Ok(made)
+    }
+}
+
+/// Whether GL can swizzle a texture's channels: OpenGL ES 3.0, OpenGL 3.3.
+fn can_swizzle(gl: &glow::Context) -> bool {
+    let version = gl.version();
+    let at_least = if version.is_embedded { (3, 0) } else { (3, 3) };
+    (version.major, version.minor) >= at_least
+}
+
+#[cfg(test)]
+mod tests {
+    use super::red_blue_swapped;
+
+    #[test]
+    fn red_and_blue_swap_both_ways() {
+        let code = |c: &[u8; 4]| u32::from_le_bytes(*c);
+        assert_eq!(red_blue_swapped(code(b"AR24")), code(b"AB24"));
+        assert_eq!(red_blue_swapped(code(b"AB24")), code(b"AR24"));
+        assert_eq!(red_blue_swapped(code(b"XR24")), code(b"XB24"));
+        assert_eq!(red_blue_swapped(red_blue_swapped(code(b"XB24"))), code(b"XB24"));
+        assert_eq!(red_blue_swapped(code(b"NV12")), code(b"NV12"));
     }
 }

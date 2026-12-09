@@ -552,6 +552,14 @@ impl Gradient {
         })
     }
 
+    /// The same gradient with every stop's alpha times `opacity`.
+    pub fn faded(mut self, opacity: f32) -> Self {
+        for stop in &mut self.stops[..self.count as usize] {
+            stop.color[3] *= opacity;
+        }
+        self
+    }
+
     /// The stops, in order: what the GPU's shader is given.
     pub fn stops(&self) -> &[Stop] {
         &self.stops[..self.count as usize]

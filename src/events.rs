@@ -45,6 +45,9 @@ pub enum EventKind {
     MouseDoubleClicked,
     /// The wheel turned: `dx`, `dy` in notches.
     WheelMoved,
+    /// Two fingers drawn apart or together: `dx` the scale since the last
+    /// (above 1 apart), about `x`, `y`.
+    Zoomed,
     /// The pointer came over the window: `x`, `y`.
     MouseEntered,
     /// The pointer left the window.
@@ -162,6 +165,12 @@ impl Event {
                 x: *x,
                 y: *y,
                 ..Event::blank(EventKind::MouseEntered)
+            },
+            Raw::Zoomed { scale, x, y } => Event {
+                dx: *scale,
+                x: *x,
+                y: *y,
+                ..Event::blank(EventKind::Zoomed)
             },
             Raw::MouseLeft => Event::blank(EventKind::MouseLeft),
             Raw::Resized { width, height } => Event {

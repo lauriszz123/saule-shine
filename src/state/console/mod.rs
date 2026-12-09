@@ -9,11 +9,13 @@
 //! has one and drawn into the frames where not ([`cursor`]).
 
 mod cursor;
+mod fingers;
 mod display;
 mod gpu;
 mod input;
 mod keymap;
 mod touchpad;
+mod turn;
 mod vt;
 
 use std::time::Instant;
@@ -32,7 +34,13 @@ use vt::Vt;
 ///
 /// `SHINE_BACKEND=console` or `desktop` decides outright. Otherwise: yes when
 /// there is no desktop session to open a window in (neither `DISPLAY` nor
-/// `WAYLAND_DISPLAY`) and there is a DRM device to draw on.
+/// `WAYLAND_DISPLAY`) and the kernel draws screens through DRM.
+///
+/// Not "when there is a `card0`": on a machine started by UEFI the
+/// firmware's framebuffer is `card0` (simpledrm) until the chip's own
+/// driver takes the screen over, which is then `card1`, and for a moment
+/// there may be no card at all. [`Display::open`] finds the card, and
+/// waits for one.
 pub(super) fn wanted() -> bool {
     match std::env::var("SHINE_BACKEND").as_deref() {
         Ok("console") => return true,
@@ -42,7 +50,7 @@ pub(super) fn wanted() -> bool {
     let desktop = ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
-    !desktop && std::path::Path::new("/dev/dri/card0").exists()
+    !desktop && std::path::Path::new("/sys/class/drm").is_dir()
 }
 
 pub(super) struct Console {
@@ -56,6 +64,8 @@ pub(super) struct Console {
     _vt: Option<Vt>,
     cursor: Cursor,
     cursor_visible: bool,
+    /// The pointer was hidden for a finger (see `crate::pointer::touching`).
+    touch_hidden: bool,
     /// The driver shows the cursor itself.
     hardware_cursor: bool,
     /// Where the cursor was last shown, and as what: a cursor drawn into the
@@ -65,6 +75,9 @@ pub(super) struct Console {
     /// next to be, for motion held back (see `rest`).
     motion_told: Instant,
     motion_due: Option<Instant>,
+    /// Quarter turns clockwise the picture is turned on the panel (see
+    /// `turn`).
+    turns: u8,
 }
 
 /// How often at most a program resting is told the pointer moved, where
@@ -83,10 +96,12 @@ impl Console {
             _vt: vt,
             cursor: Cursor::Arrow,
             cursor_visible: true,
+            touch_hidden: false,
             hardware_cursor: false,
             shown: None,
             motion_told: Instant::now(),
             motion_due: None,
+            turns: 0,
         };
         console.upload_cursor();
         // The GPU only with the hardware cursor: a cursor drawn into the
@@ -142,7 +157,7 @@ impl Console {
             .display
             .set_cursor_image(&shape.argb(display::CURSOR_SIZE));
         if self.hardware_cursor {
-            if self.cursor_visible {
+            if self.shows_cursor() {
                 self.move_hardware_cursor();
             } else {
                 self.display.hide_cursor();
@@ -158,10 +173,22 @@ impl Console {
         }
     }
 
+    /// The program wants the pointer shown, and no finger has it.
+    fn shows_cursor(&self) -> bool {
+        self.cursor_visible && !self.touch_hidden
+    }
+
     fn move_hardware_cursor(&mut self) {
-        let (x, y) = self.pointer();
+        let (x, y) = self.panel_pointer();
         let hot = cursor::shape(self.cursor).hotspot;
         self.display.move_cursor(x - hot.0, y - hot.1);
+    }
+
+    /// Where the pointer is on the panel, the screen turned or not.
+    fn panel_pointer(&self) -> (i32, i32) {
+        let (w, h) = self.display.size();
+        let (x, y) = turn::to_panel(self.input.pos, (w as f64, h as f64), self.turns);
+        (x as i32, y as i32)
     }
 }
 
@@ -171,7 +198,7 @@ impl Backend for Console {
     }
 
     fn size(&self) -> (usize, usize) {
-        self.display.size()
+        turn::turned_size(self.display.size(), self.turns)
     }
 
     fn scale(&self) -> f64 {
@@ -185,16 +212,28 @@ impl Backend for Console {
     fn pump(&mut self) {
         let before = self.pointer();
         self.input.pump();
-        if self.hardware_cursor && self.cursor_visible && self.pointer() != before {
+        // A finger took the pointer, or a mouse took it back.
+        let touching = crate::pointer::touching();
+        if touching != self.touch_hidden {
+            self.touch_hidden = touching;
+            if self.hardware_cursor && self.cursor_visible {
+                if touching {
+                    self.display.hide_cursor();
+                } else {
+                    self.upload_cursor();
+                }
+            }
+        }
+        if self.hardware_cursor && self.shows_cursor() && self.pointer() != before {
             self.move_hardware_cursor();
         }
     }
 
     fn present(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         self.pump();
-        let drawn = (!self.hardware_cursor && self.cursor_visible)
-            .then(|| (self.pointer(), self.cursor));
-        self.display.present(buf, w, h, |frame, pitch, sw, sh| {
+        let drawn = (!self.hardware_cursor && self.shows_cursor())
+            .then(|| (self.panel_pointer(), self.cursor));
+        self.display.present(buf, w, h, self.turns, |frame, pitch, sw, sh| {
             if let Some(((x, y), style)) = drawn {
                 cursor::shape(style).draw(frame, pitch, sw, sh, x, y);
             }
@@ -212,7 +251,7 @@ impl Backend for Console {
         let Some(gpu) = self.gpu.as_mut() else {
             return Ok(false);
         };
-        if let Err(e) = gpu.present(&mut self.display, texture) {
+        if let Err(e) = gpu.present(&mut self.display, texture, self.turns) {
             if crate::gpu::tracing() {
                 eprintln!("shine: the GPU failed ({e}); drawing on the CPU");
             }
@@ -251,6 +290,7 @@ impl Backend for Console {
             let mut fds: Vec<libc::pollfd> = input
                 .into_iter()
                 .chain(crate::compositor::wait_fds())
+                .chain(crate::state::wake_fds())
                 .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
                 .collect();
             let mut wait = timeout.saturating_sub(started.elapsed()).min(self.input.next_scan());
@@ -270,7 +310,8 @@ impl Backend for Console {
             self.pump();
             let now = Instant::now();
             // The time is up, or something other than the pointer moving
-            // came (an app's frame or call is on the other descriptors).
+            // came (an app's frame or call is on the other descriptors, or
+            // a call to the program's own services on those it gave).
             let other = self.input.happened() != happened || fds[watched..].iter().any(|p| p.revents != 0);
             let moved = self.pointer() != at;
             let due = self.motion_due.is_some_and(|due| now >= due);
@@ -300,7 +341,7 @@ impl Backend for Console {
     }
 
     fn wants_present(&self) -> bool {
-        let wanted = (!self.hardware_cursor && self.cursor_visible)
+        let wanted = (!self.hardware_cursor && self.shows_cursor())
             .then(|| (self.pointer(), self.cursor));
         wanted != self.shown
     }
@@ -329,6 +370,10 @@ impl Backend for Console {
         self.input.wheel
     }
 
+    fn zoom(&self) -> Option<(f64, f64, f64)> {
+        self.input.zoom.map(|(scale, (x, y))| (scale, x, y))
+    }
+
     fn is_active(&mut self) -> bool {
         true
     }
@@ -351,6 +396,22 @@ impl Backend for Console {
                 self.upload_cursor();
             }
         }
+    }
+
+    fn set_screen_power(&mut self, on: bool) -> bool {
+        self.display.set_power(on)
+    }
+
+    fn set_rotation(&mut self, turns: u8) -> bool {
+        let turns = turns % 4;
+        if turns != self.turns {
+            self.turns = turns;
+            self.input.turn(self.display.size(), turns);
+            if self.hardware_cursor && self.shows_cursor() {
+                self.move_hardware_cursor();
+            }
+        }
+        true
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {

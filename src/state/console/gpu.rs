@@ -158,9 +158,9 @@ impl ConsoleGpu {
     }
 
     /// Put `texture` (the screen the renderer drew) on the screen.
-    pub(super) fn present(&mut self, display: &mut Display, texture: &Texture) -> Result<(), String> {
+    pub(super) fn present(&mut self, display: &mut Display, texture: &Texture, turns: u8) -> Result<(), String> {
         let dev = self.dev.as_ref().ok_or("the GPU is gone")?;
-        gpu::show(dev, texture, self.width, self.height)?;
+        gpu::show(dev, texture, self.width, self.height, turns)?;
 
         // SAFETY: GBM calls on this console's surface, after the swap gave
         // it a finished buffer.

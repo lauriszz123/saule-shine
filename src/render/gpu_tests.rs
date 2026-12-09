@@ -80,7 +80,12 @@ const SCENES: &[(&str, Scene)] = &[
     ("an image with rounded corners", |r| {
         backdrop(r);
         let image = pattern(r)?;
-        r.draw_rounded(image, 30.0, 40.0, 9.0, None, None)
+        r.draw_rounded(image, 30.0, 40.0, 9.0, None, None, (0.0, 0.0))
+    }),
+    ("part of an image from inside it, rounded", |r| {
+        backdrop(r);
+        let image = pattern(r)?;
+        r.draw_rounded(image, 30.0, 40.0, 6.0, Some(20.0), Some(14.0), (5.0, 7.0))
     }),
     ("a frame of a sheet, doubled", |r| {
         backdrop(r);
@@ -239,7 +244,7 @@ const SCENES: &[(&str, Scene)] = &[
         let image = pattern(r)?;
         for (i, mode) in ["replace", "add", "subtract", "multiply", "screen"].iter().enumerate() {
             r.set_blend_mode(mode)?;
-            r.draw_rounded(image, 5.0 + i as f64 * 30.0, 50.0, 8.0, None, None)?;
+            r.draw_rounded(image, 5.0 + i as f64 * 30.0, 50.0, 8.0, None, None, (0.0, 0.0))?;
         }
         Ok(())
     }),
@@ -256,7 +261,7 @@ const SCENES: &[(&str, Scene)] = &[
             }
         }
         r.upload_opaque(window, &frame)?;
-        r.draw_rounded(window, 10.0, 10.0, 6.0, None, None)?;
+        r.draw_rounded(window, 10.0, 10.0, 6.0, None, None, (0.0, 0.0))?;
         r.set_color(1.0, 1.0, 1.0, 0.5);
         r.draw_canvas(window, 70.0, 30.0, 0.2, 1.3, 1.3, 0.0, 0.0)?;
         // And read back by the CPU, alpha and all.
@@ -388,6 +393,24 @@ const SCENES: &[(&str, Scene)] = &[
         r.set_gradient(Gradient::new(round, &stops)?);
         r.circle("fill", 80.0, 90.0, 28.0, None)?;
         r.rectangle("fill", 120.3, 70.2, 30.0, 40.0, 6.0, 6.0)
+    }),
+    ("large rounded panels: their middles plain, the shader on the bands round them", |r| {
+        backdrop(r);
+        r.set_color(0.9, 0.8, 0.7, 0.6);
+        r.rectangle("fill", 10.3, 8.6, 140.0, 100.0, 18.0, 18.0)?;
+        r.set_color(0.1, 0.9, 0.4, 1.0);
+        r.set_line_width(3.0);
+        r.rectangle("line", 20.5, 20.25, 120.0, 80.0, 12.0, 12.0)?;
+        r.set_color(0.2, 0.3, 0.9, 0.8);
+        r.rectangle("fill", 25.7, 45.0, 110.0, 30.0, 15.0, 15.0)?;
+        let stops = [
+            Stop { at: 0.0, color: [1.0, 0.2, 0.2, 1.0] },
+            Stop { at: 1.0, color: [0.1, 0.2, 1.0, 0.7] },
+        ];
+        let linear = GradientKind::Linear { x0: 0.0, y0: 0.0, x1: 160.0, y1: 120.0 };
+        r.set_gradient(Gradient::new(linear, &stops)?);
+        r.set_scissor(Some((0.0, 0.0, 120.0, 90.0)));
+        r.rectangle("fill", 40.25, 30.5, 100.0, 80.0, 20.0, 10.0)
     }),
     ("shapes in every blend mode", |r| {
         backdrop(r);
@@ -843,7 +866,7 @@ fn a_frame_of_a_window_timed() {
             if std::env::var_os("SHINE_PICTURES_PLAIN").is_some() {
                 r.draw_canvas(image, x, y, 0.0, 1.0, 1.0, 0.0, 0.0)?;
             } else {
-                r.draw_rounded(image, x, y, 8.0, None, None)?;
+                r.draw_rounded(image, x, y, 8.0, None, None, (0.0, 0.0))?;
             }
             r.set_color(0.9, 0.9, 0.9, 1.0);
             r.print("Evening", x + 4.0, y + 62.0)?;
@@ -872,4 +895,86 @@ fn a_frame_of_a_window_timed() {
     }
     let took = began.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
     eprintln!("a frame: {took:.3} ms");
+}
+
+/// A page of a home screen swiped across, timed, on the GPU and on the
+/// CPU: twelve rounded tiles with their names, a dock of five on a pill,
+/// and a card the size of an app's in the switcher, all moving by parts
+/// of a pixel each frame, as under a finger.
+/// `cargo test --release home_screen_swiped_timed -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn home_screen_swiped_timed() {
+    let frame = |r: &mut Renderer, shift: f64| -> Result<(), String> {
+        r.set_scissor(None);
+        r.clear(Some((0.25, 0.2, 0.45, 1.0)));
+        for i in 0..12 {
+            let (col, row) = (f64::from(i % 4), f64::from(i / 4));
+            let (x, y) = (70.0 + col * 188.0 - shift, 84.0 + row * 171.0);
+            r.set_color(0.3 + col * 0.1, 0.5, 0.9 - row * 0.2, 1.0);
+            r.rectangle("fill", x, y, 96.0, 96.0, 22.0, 22.0)?;
+            r.set_color(1.0, 1.0, 1.0, 1.0);
+            r.circle("fill", x + 48.0, y + 48.0, 20.0, None)?;
+            r.print("Calculator", x + 4.0, y + 108.0)?;
+        }
+        r.set_color(1.0, 1.0, 1.0, 0.25);
+        r.rectangle("fill", 133.0, 1120.0, 534.0, 116.0, 32.0, 32.0)?;
+        for i in 0..5 {
+            r.set_color(0.2, 0.55, 0.95, 1.0);
+            r.rectangle("fill", 151.0 + f64::from(i) * 103.0, 1131.0, 90.0, 90.0, 20.0, 20.0)?;
+        }
+        r.set_color(0.15, 0.15, 0.17, 0.9);
+        r.rectangle("fill", 260.0 + shift * 0.5, 405.0, 280.0, 420.0, 24.0, 24.0)?;
+        r.set_color(1.0, 1.0, 1.0, 0.5);
+        r.rectangle("fill", 310.0, 1258.0, 180.0, 6.0, 3.0, 3.0)
+    };
+    let run = |r: &mut Renderer, name: &str| {
+        frame(r, 0.0).expect("a frame");
+        r.sync_cpu(Which::Screen);
+        let frames = 120;
+        let began = std::time::Instant::now();
+        for i in 0..frames {
+            frame(r, f64::from(i) * 3.37).expect("a frame");
+        }
+        r.sync_cpu(Which::Screen);
+        let took = began.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        eprintln!("{name}: {took:.2} ms a frame");
+    };
+    let mut cpu = Renderer::headless(800, 1280);
+    run(&mut cpu, "CPU");
+    // The GPU too, when asked (`SHINE_BENCH_GPU=1`): under WSL's D3D12 a
+    // screen this size stops answering.
+    if std::env::var_os("SHINE_BENCH_GPU").is_none() {
+        return;
+    }
+    if let Ok(device) = Device::headless() {
+        eprintln!("on {}", device.description);
+        let mut gpu = Renderer::headless(800, 1280);
+        gpu.attach_gpu_always(Rc::new(device));
+        run(&mut gpu, "GPU");
+    }
+}
+
+#[test]
+fn a_rounded_shape_moving_by_parts_of_a_pixel_is_no_new_shape() {
+    // Tiles, pills and rings under a finger land somewhere new on a pixel
+    // every frame. Their coverage is the GPU's own to work out
+    // (`gpu::Cover::Round`): none is worked out on the CPU and kept.
+    let Some(mut r) = on_a_gpu() else {
+        eprintln!("skipped: no GPU");
+        return;
+    };
+    for step in 0..24 {
+        let x = 10.0 + f64::from(step) * 0.37;
+        r.set_color(0.3, 0.6, 0.9, 1.0);
+        r.rectangle("fill", x, 10.0, 60.0, 60.0, 14.0, 14.0).expect("a tile");
+        r.rectangle("fill", x, 80.0, 90.0, 24.0, 12.0, 12.0).expect("a pill");
+        r.circle("fill", x + 120.0, 40.0, 16.0, None).expect("a knob");
+        r.set_line_width(2.0);
+        r.rectangle("line", x, 30.0, 40.0, 20.0, 5.0, 5.0).expect("a key cap");
+    }
+    assert!(r.known.is_empty(), "{} shapes kept", r.known.len());
+    assert!(r.screen_texture().is_some(), "drawn on the CPU");
+    r.sync_cpu(Which::Screen);
+    assert!(r.screen.buf.iter().any(|&p| p != 0), "nothing drawn");
 }

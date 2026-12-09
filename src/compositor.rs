@@ -246,6 +246,13 @@ struct Server {
     windows: BTreeMap<i64, Win>,
     next_id: i64,
     happened: Vec<Happened>,
+    /// What a window is told as it opens, before its first frame
+    /// (`Compositor.setOpening`): its size (0 by 0 for the one it asked
+    /// for) and its scale (0 for none said).
+    opening: (i64, i64, f64),
+    /// And the insets it is told as it opens (`Compositor.setOpeningInsets`):
+    /// top, right, bottom, left.
+    opening_insets: (i64, i64, i64, i64),
 }
 
 thread_local! {
@@ -349,7 +356,9 @@ impl Apps {
                 g.move_shared_frames(from, idx);
             }
             let buffers = buffers.as_ref().map(|(b, w, h)| (b.as_slice(), *w as usize, *h as usize));
-            g.show_shared_frame(idx, buffers, index)
+            // Shine's own buffers, in its order (a Wayland app's come
+            // through the bridge the same way, taken as Shine's too).
+            g.show_shared_frame(idx, buffers, index, false)
         })??;
         with_server(|s| {
             s.happened.push(Happened::Frame(id));
@@ -430,7 +439,7 @@ impl Handler for Apps {
                 let pid = looper.peer(from).and_then(|p| p.pid);
                 let title = title.clone();
                 let events = *events;
-                with_server(|s| {
+                let (id, opening) = with_server(|s| {
                     s.next_id += 1;
                     let id = s.next_id;
                     s.windows.insert(
@@ -449,8 +458,23 @@ impl Handler for Apps {
                         },
                     );
                     s.happened.push(Happened::Opened(id, title, w, h, resizable));
-                    Ok(vec![Wire::Int(id)])
-                })
+                    Ok((id, (s.opening, s.opening_insets)))
+                })?;
+                // Said before the answer, so the app has them before it
+                // draws at all: its first frame is at the size and scale it
+                // will be shown at, and it is not laid out twice.
+                let ((width, height, scale), (top, right, bottom, left)) = opening;
+                if scale > 0.0 {
+                    let _ = looper.send(from, events, "scale", vec![Wire::Float(scale)]);
+                }
+                if top > 0 || right > 0 || bottom > 0 || left > 0 {
+                    let insets = vec![Wire::Int(top), Wire::Int(right), Wire::Int(bottom), Wire::Int(left)];
+                    let _ = looper.send(from, events, "insets", insets);
+                }
+                if resizable && width > 0 && height > 0 {
+                    let _ = looper.send(from, events, "configure", vec![Wire::Int(width), Wire::Int(height)]);
+                }
+                Ok(vec![Wire::Int(id)])
             }
             "attach" => {
                 let mut args = args.into_iter();
@@ -675,6 +699,8 @@ fn compositor_start(service: Option<String>) -> Result<(), String> {
             looper: Some(looper),
             windows: BTreeMap::new(),
             next_id: 0,
+            opening: (0, 0, 0.0),
+            opening_insets: (0, 0, 0, 0),
             happened: Vec::new(),
         })
     });
@@ -774,6 +800,48 @@ fn compositor_configure(id: i64, width: i64, height: i64) -> Result<(), String> 
     tell(id, "configure", vec![Wire::Int(width), Wire::Int(height)])
 }
 
+/// `Compositor.setOpening(width, height, scale)` — what every window that
+/// opens from now on is told before its first frame: its size, as
+/// `configure` gives it (0 by 0 leaves it the size it asked for; a window
+/// that cannot be resized keeps its own), and its scale, as `sendScale`
+/// gives it (0 for none). A window that opens at the size and scale it is
+/// shown at draws its first frame laid out as it stays, with no second
+/// layout once it is configured.
+///
+/// ```saule
+/// local width, height = Window.getSize()
+/// Compositor.setOpening(width, height, Window.getScale())
+/// ```
+#[saule_export(class = "Compositor", name = "setOpening")]
+fn compositor_set_opening(width: i64, height: i64, scale: f64) -> Result<(), String> {
+    with_server(|s| {
+        s.opening = (width.max(0), height.max(0), if scale.is_finite() { scale.max(0.0) } else { 0.0 });
+        Ok(())
+    })
+}
+
+/// `Compositor.setOpeningInsets(top, right, bottom, left)` — the insets
+/// every window that opens from now on is told before its first frame,
+/// as `setInsets` gives them (all 0 for none).
+#[saule_export(class = "Compositor", name = "setOpeningInsets")]
+fn compositor_set_opening_insets(top: i64, right: i64, bottom: i64, left: i64) -> Result<(), String> {
+    with_server(|s| {
+        s.opening_insets = (top.max(0), right.max(0), bottom.max(0), left.max(0));
+        Ok(())
+    })
+}
+
+/// `Compositor.setInsets(id, top, right, bottom, left)` — how far in from
+/// each edge the window's content is to keep, in the units of `configure`:
+/// the server draws over the strip outside (a status bar over the top of
+/// an app), and the app keeps its buttons and text out of it, its
+/// background running on under it (`Window.getInsets`). All 0 for none.
+#[saule_export(class = "Compositor", name = "setInsets")]
+fn compositor_set_insets(id: i64, top: i64, right: i64, bottom: i64, left: i64) -> Result<(), String> {
+    let side = |v: i64| Wire::Int(v.max(0));
+    tell(id, "insets", vec![side(top), side(right), side(bottom), side(left)])
+}
+
 /// `Compositor.sendScale(id, scale)` — the scale the window is to draw
 /// at: the server's own (`Window.getScale()`), so that a window is as
 /// large and as sharp as what is around it. The window's size
@@ -853,6 +921,9 @@ fn compositor_send_leave(id: i64) -> Result<(), String> {
 /// 2 right, 3 middle) pressed or released over the window.
 #[saule_export(class = "Compositor", name = "sendButton")]
 fn compositor_send_button(id: i64, button: i64, down: bool) -> Result<(), String> {
+    // Whether a finger pressed it, first: an app scrolls by a finger's
+    // drag (`Mouse.isTouch`). An app from before this ignores it.
+    tell(id, "touch", vec![Wire::Bool(crate::pointer::touching())])?;
     tell(id, "button", vec![Wire::Int(button), Wire::Bool(down)])
 }
 
@@ -861,6 +932,14 @@ fn compositor_send_button(id: i64, button: i64, down: bool) -> Result<(), String
 #[saule_export(class = "Compositor", name = "sendWheel")]
 fn compositor_send_wheel(id: i64, dx: f64, dy: f64) -> Result<(), String> {
     tell(id, "wheel", vec![Wire::Float(dx), Wire::Float(dy)])
+}
+
+/// `Compositor.sendZoom(id, scale, x, y)` — two fingers drawn apart
+/// (`scale` above 1) or together, about `x`, `y` in the window's own
+/// points: a pinch, to zoom. An app from before this ignores it.
+#[saule_export(class = "Compositor", name = "sendZoom")]
+fn compositor_send_zoom(id: i64, scale: f64, x: f64, y: f64) -> Result<(), String> {
+    tell(id, "zoom", vec![Wire::Float(scale), Wire::Float(x), Wire::Float(y)])
 }
 
 /// `Compositor.sendFocus(id, focused)` — the window gained or lost keyboard

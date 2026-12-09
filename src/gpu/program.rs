@@ -166,7 +166,7 @@ impl<K: Copy + Eq + std::hash::Hash + std::fmt::Debug, P> Variants<K, P> {
         let made = match make() {
             Ok(program) => Some(std::rc::Rc::new(program)),
             Err(why) => {
-                eprintln!("shine: the GPU cannot run shader {key:?} ({}); drawn on the CPU", why.trim());
+                eprintln!("shine: the GPU cannot run shader {key:?} ({}); drawn another way", why.trim());
                 None
             }
         };
@@ -193,6 +193,8 @@ pub(super) unsafe fn uniform(
 /// is shown.
 pub(crate) struct PresentProgram {
     pub(crate) program: glow::Program,
+    /// Quarter turns clockwise the frame is turned on the window.
+    pub(crate) turns: Option<glow::UniformLocation>,
 }
 
 impl PresentProgram {
@@ -205,18 +207,31 @@ impl PresentProgram {
                 uv = corner;
                 gl_Position = vec4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
             }";
+        // Turned, `uv` is where on the window; the frame's point there is
+        // the turn undone.
         let fragment = "
             uniform sampler2D frame;
+            uniform float turns;
             varying vec2 uv;
             void main() {
-                shineColour = vec4(texture2D(frame, uv).bgr, 1.0);
+                vec2 at = uv;
+                if (turns > 2.5) {
+                    at = vec2(1.0 - uv.y, uv.x);
+                } else if (turns > 1.5) {
+                    at = vec2(1.0 - uv.x, 1.0 - uv.y);
+                } else if (turns > 0.5) {
+                    at = vec2(uv.y, 1.0 - uv.x);
+                }
+                shineColour = vec4(texture2D(frame, at).bgr, 1.0);
             }";
         // SAFETY: the caller's context is current.
         unsafe {
             let program = link(gl, es, vertex, fragment)?;
             gl.use_program(Some(program));
             gl.uniform_1_i32(uniform(gl, program, "frame").as_ref(), 0);
-            Ok(PresentProgram { program })
+            let turns = uniform(gl, program, "turns");
+            gl.uniform_1_f32(turns.as_ref(), 0.0);
+            Ok(PresentProgram { program, turns })
         }
     }
 }
@@ -409,13 +424,20 @@ impl BlitProgram {
 /// an axis-aligned rectangle, worked out here exactly as
 /// `fill_axis_aligned_rect` works it out (four sub-rows down, exact overlap
 /// across), or from a mask of the CPU's own scanline coverage
-/// (`raster::coverage_mask`) for every other shape. The paint's
+/// (`raster::coverage_mask`) for every other shape, or, for a rectangle
+/// with rounded corners (a pill and a circle among them), from how far
+/// the pixel is from its edge, worked out here: nothing of it is the
+/// CPU's to work out, wherever it lands on a pixel. The paint's
 /// antialiasing, colour or gradient and blend mode are applied here.
 pub(crate) struct ShapeProgram {
     pub(crate) program: glow::Program,
     pub(crate) target: Option<glow::UniformLocation>,
     pub(crate) area: Option<glow::UniformLocation>,
     pub(crate) rect: Option<glow::UniformLocation>,
+    pub(crate) round_rows: Option<glow::UniformLocation>,
+    pub(crate) round_across: Option<glow::UniformLocation>,
+    pub(crate) round_outer: Option<glow::UniformLocation>,
+    pub(crate) round_inner: Option<glow::UniformLocation>,
     pub(crate) mask_origin: Option<glow::UniformLocation>,
     pub(crate) mask_corner: Option<glow::UniformLocation>,
     pub(crate) mask_scale: Option<glow::UniformLocation>,
@@ -435,6 +457,9 @@ pub(crate) struct ShapeKey {
     pub(crate) from_mask: bool,
     /// No antialiasing: a pixel is in or out.
     pub(crate) hard: bool,
+    /// Coverage of a rounded rectangle, worked out from its measures: 0
+    /// not, 1 filled, 2 outlined.
+    pub(crate) round: u8,
     /// 0 a flat colour, 1 a linear gradient, 2 a radial one.
     pub(crate) gradient: u8,
 }
@@ -458,8 +483,49 @@ impl ShapeProgram {
             uniform vec2 maskScale;
             uniform vec4 colour;
 
+            #ifdef ROUND
+            // The rounded rectangle, as `gpu::round_uniforms` works it out once
+            // for the shape, so that little is left to work out at each pixel: on
+            // Intel's third generation a shader has 64 steps, all told.
+            //
+            // `roundRows`: each of a pixel's four sub-rows from the centre, less
+            // the pixel's own row. `roundAcross.x`: a pixel's middle from the
+            // centre, less the pixel's own column. For the outer edge and the
+            // inner (an outline's), `roundOuter` and `roundInner`: how far across
+            // the straight part reaches, the corner's radius across, and the
+            // two that make how far into the corner a height is (`t` below);
+            // and in `roundAcross.yz` how far down the edge reaches (below 0
+            // where there is no inner edge).
+            uniform vec4 roundRows;
+            uniform vec4 roundAcross;
+            uniform vec4 roundOuter;
+            uniform vec4 roundInner;
+
+            // How much of the pixel the edge `e` (reaching `down`) covers along
+            // each of four sub-rows `dy` from the centre, 0 to 1: the filler's
+            // own count (`raster::fill_round`), the exact span across at each
+            // sub-row, `near` and `far` the pixel's sides from the centre's
+            // column, folded to one side.
+            vec4 across(vec4 dy, float near, float far, vec4 e, float down) {
+                vec4 t = clamp(dy * e.z - e.w, 0.0, 1.0);
+                vec4 u = max(1.0 - t * t, 0.000001);
+                vec4 reach = e.x + e.y * u * inversesqrt(u);
+                vec4 covered = clamp(min(vec4(far), reach) + min(vec4(-near), reach), 0.0, 1.0);
+                return covered * step(dy, vec4(down));
+            }
+            #endif
+
             float coverage(vec2 pixel) {
-            #ifdef FROM_MASK
+            #if defined(ROUND)
+                vec4 dy = abs(pixel.y + roundRows);
+                float a = abs(pixel.x + roundAcross.x);
+                vec4 c = across(dy, a - 0.5, a + 0.5, roundOuter, roundAcross.y);
+            #ifdef ROUND_LINE
+                // An outline: what lies between the outer edge and the inner.
+                c -= across(dy, a - 0.5, a + 0.5, roundInner, roundAcross.z);
+            #endif
+                return dot(c, vec4(0.25));
+            #elif defined(FROM_MASK)
                 return texture2D(mask, (maskCorner + pixel - maskOrigin + 0.5) * maskScale).r;
             #else
                 float inside = 0.0;
@@ -527,7 +593,7 @@ impl ShapeProgram {
             #endif
             }";
         let mut defines = format!("#define MODE {}\n#define GRADIENT {}\n", key.mode, key.gradient);
-        for (on, name) in [(key.from_mask, "FROM_MASK"), (key.hard, "HARD")] {
+        for (on, name) in [(key.from_mask, "FROM_MASK"), (key.hard, "HARD"), (key.round > 0, "ROUND"), (key.round == 2, "ROUND_LINE")] {
             if on {
                 defines.push_str(&format!("#define {name}\n"));
             }
@@ -541,6 +607,10 @@ impl ShapeProgram {
                 target: uniform(gl, program, "target"),
                 area: uniform(gl, program, "area"),
                 rect: uniform(gl, program, "rect"),
+                round_rows: uniform(gl, program, "roundRows"),
+                round_across: uniform(gl, program, "roundAcross"),
+                round_outer: uniform(gl, program, "roundOuter"),
+                round_inner: uniform(gl, program, "roundInner"),
                 mask_origin: uniform(gl, program, "maskOrigin"),
                 mask_corner: uniform(gl, program, "maskCorner"),
                 mask_scale: uniform(gl, program, "maskScale"),

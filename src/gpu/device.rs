@@ -82,7 +82,7 @@ const PLAIN_BATCH: BatchKey = BatchKey { mode: 0, hard: false, pictures: false }
 
 const PLAIN_BLIT: BlitKey =
     BlitKey { mode: 0, check_inside: false, rounded: false, nearest: false, opaque: false, simple: false };
-const PLAIN_SHAPE: ShapeKey = ShapeKey { mode: 0, from_mask: false, hard: false, gradient: 0 };
+const PLAIN_SHAPE: ShapeKey = ShapeKey { mode: 0, from_mask: false, hard: false, round: 0, gradient: 0 };
 const PLAIN_GLYPH: TextKey = TextKey { mode: 0, sampling: GlyphSampling::Exact };
 
 impl Device {

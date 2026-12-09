@@ -81,6 +81,37 @@ fn push_all_saves_the_whole_state() {
 }
 
 #[test]
+fn opacity_fades_what_is_drawn_and_is_saved_with_the_state() {
+    let mut r = renderer(4, 4);
+    opaque_red(&mut r);
+    r.push(true);
+    r.set_opacity(0.5);
+    r.rectangle("fill", 0.0, 0.0, 4.0, 4.0, 0.0, 0.0).expect("fill");
+    let alpha = r.pixel(1, 1) >> 24;
+    assert!((126..=129).contains(&alpha), "half shown: {alpha}");
+    // The colour asked for is as it was given.
+    assert_eq!(r.color(), (1.0, 0.0, 0.0, 1.0));
+    r.pop().expect("pop");
+    assert_eq!(r.opacity(), 1.0);
+}
+
+#[test]
+fn opacity_fades_a_gradient_too() {
+    let mut r = renderer(8, 4);
+    let white = Stop { at: 0.0, color: [1.0, 1.0, 1.0, 1.0] };
+    let gradient = Gradient::new(
+        GradientKind::Linear { x0: 0.0, y0: 0.0, x1: 8.0, y1: 0.0 },
+        &[white, Stop { at: 1.0, ..white }],
+    )
+    .expect("gradient");
+    r.set_gradient(gradient);
+    r.set_opacity(0.25);
+    r.rectangle("fill", 0.0, 0.0, 8.0, 4.0, 0.0, 0.0).expect("fill");
+    let alpha = r.pixel(4, 2) >> 24;
+    assert!((62..=66).contains(&alpha), "a quarter shown: {alpha}");
+}
+
+#[test]
 fn popping_an_empty_stack_is_an_error_rather_than_a_panic() {
     let mut r = renderer(4, 4);
     assert!(r.pop().is_err());
@@ -862,10 +893,23 @@ fn screen_delta(a: &Renderer, b: &Renderer, tolerance: u32) -> (u32, usize) {
     (worst, off)
 }
 
+/// A rectangle's outline as a path, its arcs in so many pieces they are
+/// curves: what a rounded one drawn from its measures (`raster::Round`)
+/// must come to.
+fn finely(r: &mut Renderer, mode: &str, x: f64, y: f64, w: f64, h: f64, radius: f64) -> Result<(), String> {
+    if radius > 0.0 {
+        crate::geom::rounded_rect_path_into(x, y, w, h, radius, radius, 4096, &mut r.scratch.local);
+    } else {
+        crate::geom::rect_path_into(x, y, w, h, &mut r.scratch.local);
+    }
+    r.draw_local_path(mode, true)
+}
+
 #[test]
-fn an_outline_drawn_in_pieces_matches_the_path() {
+fn an_outline_is_its_path() {
     // Square and rounded, thin and thick, on and off whole pixels, moved and
-    // scaled: the pieces draw what the one path did.
+    // scaled: the pieces (square) and the measures (rounded) draw what the
+    // one path, its arcs curves, does.
     let cases = [
         (10.0, 10.0, 60.0, 40.0, 0.0, 1.0, 1.0),
         (10.5, 10.5, 59.0, 39.0, 0.0, 1.0, 1.0),
@@ -884,7 +928,7 @@ fn an_outline_drawn_in_pieces_matches_the_path() {
             if pieces {
                 r.rectangle("line", x, y, w, h, radius, radius).expect("pieces");
             } else {
-                r.rectangle_path("line", x, y, w, h, radius, radius).expect("path");
+                finely(&mut r, "line", x, y, w, h, radius).expect("path");
             }
             r
         };
@@ -901,10 +945,10 @@ fn an_outline_drawn_in_pieces_matches_the_path() {
 }
 
 #[test]
-fn a_rounded_fill_drawn_in_pieces_matches_the_path() {
+fn a_rounded_fill_is_its_curve() {
     // Cards and panels, on and off whole pixels, see-through and solid,
-    // moved and scaled, cut by a scissor: the pieces draw what the one
-    // path did.
+    // moved and scaled, cut by a scissor: drawn from their measures they
+    // are what the one path, its arcs curves, is.
     let cases = [
         (10.0, 10.0, 120.0, 90.0, 10.0, 1.0, 1.0),
         (10.5, 10.25, 119.0, 89.5, 10.0, 0.7, 1.0),
@@ -922,7 +966,7 @@ fn a_rounded_fill_drawn_in_pieces_matches_the_path() {
                 if pieces {
                     r.rectangle("fill", x, y, w, h, radius, radius).expect("pieces");
                 } else {
-                    r.rectangle_path("fill", x, y, w, h, radius, radius).expect("path");
+                    finely(&mut r, "fill", x, y, w, h, radius).expect("path");
                 }
                 r
             };

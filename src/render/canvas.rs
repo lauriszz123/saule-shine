@@ -60,7 +60,10 @@ impl Renderer {
         let (w, h) = self.target_size();
         let bounds = Rect::surface(w, h);
         Paint {
-            color: narrow(self.st.color),
+            color: {
+                let [r, g, b, a] = narrow(self.st.color);
+                [r, g, b, a * self.st.opacity as f32]
+            },
             // Premultiplied is for images: shapes and text blend as usual.
             blend: match self.st.blend {
                 BlendMode::Premultiplied => BlendMode::Alpha,
@@ -72,7 +75,10 @@ impl Renderer {
             },
             antialias: self.st.smooth,
             linear_filter: self.linear_filter,
-            gradient: self.st.gradient,
+            gradient: match self.st.gradient {
+                Some(g) if self.st.opacity < 1.0 => Some(g.faded(self.st.opacity as f32)),
+                other => other,
+            },
             corner_radius: 0.0,
         }
     }
@@ -179,12 +185,16 @@ impl Renderer {
         radius: f64,
         width: Option<f64>,
         height: Option<f64>,
+        from: (f64, f64),
     ) -> Result<(), String> {
         let idx = self.canvas_index(handle, "Graphics.drawRounded")?;
         let (w, h) = self.canvas_size(idx, "Graphics.drawRounded")?;
-        let w = width.map_or(w as f64, |given| given.clamp(0.0, w as f64));
-        let h = height.map_or(h as f64, |given| given.clamp(0.0, h as f64));
-        let frame = Rect::new(0.0, 0.0, w, h);
+        let (w, h) = (w as f64, h as f64);
+        let left = if from.0.is_finite() { from.0.clamp(0.0, w) } else { 0.0 };
+        let top = if from.1.is_finite() { from.1.clamp(0.0, h) } else { 0.0 };
+        let w = width.map_or(w - left, |given| given.clamp(0.0, w - left));
+        let h = height.map_or(h - top, |given| given.clamp(0.0, h - top));
+        let frame = Rect::new(left, top, w, h);
         let paint = Paint {
             corner_radius: radius.max(0.0),
             ..self.blit_paint()

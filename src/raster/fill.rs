@@ -69,19 +69,202 @@ pub fn fill_paths_with(
         return;
     }
 
-    let solid = paint.opaque_pixel();
-    // Alpha is the only mode with an integer implementation; the rest keep the
-    // general float path.
-    let src8 = (paint.blend == BlendMode::Alpha).then(|| Src8::new(paint.color));
-    if src8.is_some_and(|s| s.a == 0) {
-        return; // fully transparent alpha paint writes nothing
-    }
-
+    let Some(blend) = Blend::of(paint) else {
+        return;
+    };
     let Some(bounds) = prepare_scan(paths, clip, surf.w, surf.h, scratch) else {
         return;
     };
     let px0 = bounds.0;
     scan_rows(bounds, clip, scratch, |py, coverage, spans| {
+        blend.row(surf, paint, px0, py, coverage, spans);
+    });
+}
+
+/// A rectangle with rounded corners, in device pixels: its centre, half
+/// its size each way, its corners' radii across and down, and for an
+/// outline the line's width (0 for a fill), the line centred on the edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Round {
+    pub(crate) centre: (f64, f64),
+    pub(crate) half: (f64, f64),
+    pub(crate) radii: (f64, f64),
+    pub(crate) line: f64,
+}
+
+impl Round {
+    /// How far each way from the centre the rectangle grown by `grow` all
+    /// round (its corners' radii too) reaches across at height `sy`; `None`
+    /// where it does not reach that height, or has no size. The GPU's shape
+    /// shader (`gpu::program`, `across`) works out the same.
+    fn reach(&self, sy: f64, grow: f64) -> Option<f64> {
+        let (hx, hy) = (self.half.0 + grow, self.half.1 + grow);
+        let dy = (sy - self.centre.1).abs();
+        if hx <= 1e-4 || hy <= 1e-4 || dy > hy {
+            return None;
+        }
+        let rx = (self.radii.0 + grow).clamp(0.0, hx);
+        let ry = (self.radii.1 + grow).clamp(0.0, hy);
+        let t = ((dy - hy + ry) / ry.max(1e-4)).clamp(0.0, 1.0);
+        Some(hx - rx + rx * (1.0 - t * t).sqrt())
+    }
+
+    /// A box in the middle no edge passes through: all covered for a fill,
+    /// none of it for an outline (inside its inner edge). The larger of the
+    /// two bars of the cross the corners leave whole, upright or across;
+    /// empty where there is none.
+    pub(crate) fn middle(&self) -> Rect {
+        let grow = -self.line * 0.5;
+        let (hx, hy) = (self.half.0 + grow, self.half.1 + grow);
+        let (cx, cy) = self.centre;
+        if hx <= 0.0 || hy <= 0.0 {
+            return Rect { x0: cx, y0: cy, x1: cx, y1: cy };
+        }
+        let rx = (self.radii.0 + grow).clamp(0.0, hx);
+        let ry = (self.radii.1 + grow).clamp(0.0, hy);
+        let (mx, my) = if (hx - rx) * hy >= hx * (hy - ry) { (hx - rx, hy) } else { (hx, hy - ry) };
+        Rect {
+            x0: cx - mx,
+            y0: cy - my,
+            x1: cx + mx,
+            y1: cy + my,
+        }
+    }
+}
+
+/// Fill (or outline) `round` with `paint`, its coverage worked out from its
+/// measures as the filler counts any shape's (four sub-rows, the exact span
+/// across each), without making it into a path: its arcs are arcs, not
+/// the straight pieces a path would make of them, and are as the GPU draws
+/// them.
+pub(crate) fn fill_round(surf: &mut Surface, round: &Round, paint: &Paint, scratch: &mut FillScratch) {
+    let clip = paint.clip.intersect(&Rect::surface(surf.w, surf.h));
+    if clip.is_empty() {
+        return;
+    }
+    let Some(blend) = Blend::of(paint) else {
+        return;
+    };
+    let grow = round.line * 0.5;
+    let (cx, cy) = round.centre;
+    let bbox = Rect {
+        x0: cx - round.half.0 - grow,
+        y0: cy - round.half.1 - grow,
+        x1: cx + round.half.0 + grow,
+        y1: cy + round.half.1 + grow,
+    };
+    let (px0, py0, px1, py1) = bbox.intersect(&clip).pixel_bounds(surf.w, surf.h);
+    if px1 <= px0 || py1 <= py0 {
+        return;
+    }
+    let width = px1 - px0;
+    if scratch.coverage.len() < width {
+        scratch.coverage.resize(width, 0.0);
+    }
+    let coverage = &mut scratch.coverage[..width];
+    let spans = &mut scratch.spans;
+    let weight = 1.0 / SUBSAMPLES as f32;
+    let (left, right) = (clip.x0, clip.x1);
+    // Each sub-row's spans: one, or two either side of an outline's inside.
+    let pieces_at = |sy: f64| {
+        let outer = round.reach(sy, grow)?;
+        let inner = if round.line > 0.0 { round.reach(sy, -grow) } else { None };
+        Some(match inner {
+            Some(inner) => [(cx - outer, cx - inner), (cx + inner, cx + outer)],
+            None => [(cx - outer, cx + outer), (0.0, 0.0)],
+        })
+    };
+    // Rows along the straight sides, every sub-row of each the same, are
+    // gathered while they last and laid on as the rectangles they are: one
+    // pass over their pixels, by the filler's own rectangle (which counts
+    // what it covers just as this does), not through the coverage buffer.
+    // A gradient has no runs of one colour, and goes row by row.
+    let flat = paint.gradient.is_none();
+    let mut run: Option<([(f64, f64); 2], usize)> = None;
+    let lay = |surf: &mut Surface, (pieces, top): ([(f64, f64); 2], usize), bottom: usize| {
+        for (lo, hi) in pieces {
+            let rect = Rect { x0: lo, y0: top as f64, x1: hi, y1: bottom as f64 };
+            fill_axis_aligned_rect(surf, rect, paint, clip);
+        }
+    };
+    for py in py0..py1 {
+        let rows: [_; SUBSAMPLES] =
+            std::array::from_fn(|s| pieces_at(py as f64 + (s as f64 + 0.5) / SUBSAMPLES as f64));
+        let same = rows.iter().all(|r| r.is_some() && *r == rows[0]);
+        if same && flat {
+            let pieces = rows[0].unwrap_or_default();
+            match run {
+                Some((held, _)) if held == pieces => {}
+                _ => {
+                    if let Some(done) = run.take() {
+                        lay(surf, done, py);
+                    }
+                    run = Some((pieces, py));
+                }
+            }
+            continue;
+        }
+        if let Some(done) = run.take() {
+            lay(surf, done, py);
+        }
+        // Along the straight sides every sub-row is the same: added once.
+        let (rows, weight) = if same { (&rows[..1], 1.0) } else { (&rows[..], weight) };
+        spans.clear();
+        for pieces in rows.iter().flatten() {
+            for &(lo, hi) in pieces {
+                if let Some(range) = add_span(coverage, px0, px1, lo.max(left), hi.min(right), weight) {
+                    spans.push(range);
+                }
+            }
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        merge_spans(spans);
+        blend.row(surf, paint, px0, py, coverage, spans);
+        for &(lo, hi) in spans.iter() {
+            coverage[lo..hi].fill(0.0);
+        }
+    }
+    if let Some(done) = run {
+        lay(surf, done, py1);
+    }
+}
+
+/// How a fill's paint is laid on, worked out once for all its rows.
+struct Blend {
+    /// The paint as one pixel, where it is opaque.
+    solid: Option<u32>,
+    /// Alpha is the only mode with an integer implementation; the rest keep
+    /// the general float path.
+    src8: Option<Src8>,
+}
+
+impl Blend {
+    /// `None` where the paint writes nothing at all.
+    fn of(paint: &Paint) -> Option<Blend> {
+        let src8 = (paint.blend == BlendMode::Alpha).then(|| Src8::new(paint.color));
+        if src8.is_some_and(|s| s.a == 0) {
+            return None; // fully transparent alpha paint writes nothing
+        }
+        Some(Blend {
+            solid: paint.opaque_pixel(),
+            src8,
+        })
+    }
+
+    /// Lay the paint on row `py` by `coverage` (from column `px0`) over the
+    /// column ranges `spans`.
+    fn row(
+        &self,
+        surf: &mut Surface,
+        paint: &Paint,
+        px0: usize,
+        py: usize,
+        coverage: &[f32],
+        spans: &[(usize, usize)],
+    ) {
+        let (solid, src8) = (self.solid, self.src8);
         let row = py * surf.w;
         for &(lo, hi) in spans {
             // A gradient sources a different colour per pixel, so none of the
@@ -166,7 +349,7 @@ pub fn fill_paths_with(
                 },
             }
         }
-    });
+    }
 }
 
 /// The coverage of a set of polygons (nonzero winding, as

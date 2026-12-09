@@ -142,6 +142,13 @@ impl Buttons {
         }
     }
 
+    /// Whether `button`'s last change has been seen, with none waiting:
+    /// the pointer can move for the next press without the change being
+    /// seen there.
+    pub(crate) fn settled(&self, button: usize) -> bool {
+        self.waiting.get(button).is_some_and(|w| w.is_empty()) && !self.changed[button]
+    }
+
     /// What the loop sees at this look.
     pub(crate) fn shown(&self) -> [bool; 3] {
         self.shown

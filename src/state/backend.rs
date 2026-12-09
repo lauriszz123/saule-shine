@@ -41,6 +41,15 @@ pub(crate) trait Backend {
     /// The display's scale factor, `1.0` meaning 96 DPI (`Window.getScale`).
     fn scale(&self) -> f64;
 
+    /// How far in from each edge (top, right, bottom, left, in the units of
+    /// [`Backend::size`]) the window's content is to keep, the strip
+    /// outside drawn over by its display server (`Window.getInsets`): a
+    /// tablet's status bar over the top of an app. None but inside a
+    /// display server that says so.
+    fn insets(&self) -> (f64, f64, f64, f64) {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+
     /// Framebuffer pixels per unit of [`Backend::size`] and pointer
     /// positions: the Retina backing scale on macOS, `1.0` everywhere else.
     fn backing_scale(&self) -> f64;
@@ -112,6 +121,12 @@ pub(crate) trait Backend {
     /// (`1.0` per click, positive `y` away from the user).
     fn wheel(&self) -> (f64, f64);
 
+    /// Two fingers drawn apart or together by the last pump: the scale
+    /// (above 1 apart) and about where. Only a touchscreen's.
+    fn zoom(&self) -> Option<(f64, f64, f64)> {
+        None
+    }
+
     /// Whether the window has keyboard focus.
     fn is_active(&mut self) -> bool;
 
@@ -131,6 +146,21 @@ pub(crate) trait Backend {
     fn set_cursor(&mut self, cursor: Cursor);
 
     fn set_cursor_visible(&mut self, visible: bool);
+
+    /// Turn the screen itself off (its panel and light powered down) or
+    /// on again, where the program draws on the bare screen. While it is
+    /// off, frames are not shown. False where there is no screen of its
+    /// own to turn off: a window on a desktop, or in a display server.
+    fn set_screen_power(&mut self, _on: bool) -> bool {
+        false
+    }
+
+    /// Turn the picture `turns` quarter turns clockwise on the screen, the
+    /// program drawing at the size it is turned to and touches turned
+    /// back, where the program draws on the bare screen. False elsewhere.
+    fn set_rotation(&mut self, _turns: u8) -> bool {
+        false
+    }
 
     /// The clipboard this window's display server keeps for all its apps:
     /// `None` where the window is not in one, and the clipboard is the

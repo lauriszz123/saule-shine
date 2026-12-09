@@ -147,7 +147,13 @@ pub(super) struct Display {
     reassert: bool,
     /// The hardware cursor's image, while the driver has one.
     cursor: Option<Mapped>,
+    /// The screen is powered down ([`Display::set_power`]): frames are
+    /// not shown, as showing one (setting the mode) would light it again.
+    asleep: bool,
 }
+
+/// How long [`Display::open`] waits for a screen to draw on.
+const CARD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The side of a hardware cursor image. 64×64 is what every driver with a
 /// cursor accepts.
@@ -155,8 +161,22 @@ pub(super) const CURSOR_SIZE: usize = 64;
 
 impl Display {
     /// Open the first DRM device with a connected screen, and show black on
-    /// it at the screen's preferred mode.
+    /// it at the screen's preferred mode. Where there is none yet, asked
+    /// again for up to [`CARD_WAIT`]: a program started early in boot can
+    /// come before the chip's driver has taken the screen over from the
+    /// firmware's.
     pub(super) fn open() -> Result<Display, String> {
+        let since = std::time::Instant::now();
+        loop {
+            match Display::first() {
+                Ok(display) => return Ok(display),
+                Err(e) if since.elapsed() >= CARD_WAIT => return Err(e),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        }
+    }
+
+    fn first() -> Result<Display, String> {
         let mut last_error = String::from("no /dev/dri/card* device");
         for n in 0..8 {
             let path = format!("/dev/dri/card{n}");
@@ -225,6 +245,7 @@ impl Display {
             flipping: true,
             flip_pending: false,
             reassert: false,
+            asleep: false,
             cursor: None,
         };
         for _ in 0..2 {
@@ -299,9 +320,75 @@ impl Display {
         self.card.add_framebuffer(&buffer, 24, 32)
     }
 
+    /// Power the screen down (DPMS off: the panel and its light off, by
+    /// the driver's own sequence) or up again. True when the driver took
+    /// it. Woken, the next frame sets the mode again, so that it shows
+    /// whatever the driver did on the way down.
+    pub(super) fn set_power(&mut self, on: bool) -> bool {
+        if on != self.asleep {
+            return true;
+        }
+        self.wait_for_flip();
+        // DRM_MODE_DPMS_ON and DRM_MODE_DPMS_OFF.
+        let value = if on { 0 } else { 3 };
+        // Every connector, not only up to the first that takes it.
+        let mut done = false;
+        for connector in self.connectors() {
+            done |= self.set_connector_property(connector, "DPMS", value);
+        }
+        if done {
+            self.asleep = !on;
+            if on {
+                self.reassert = true;
+            }
+        }
+        done
+    }
+
+    /// The connectors showing this display's CRTC.
+    fn connectors(&self) -> Vec<connector::Handle> {
+        let Ok(handles) = self.card.resource_handles() else {
+            return Vec::new();
+        };
+        handles
+            .connectors()
+            .iter()
+            .copied()
+            .filter(|&c| {
+                self.card
+                    .get_connector(c, false)
+                    .ok()
+                    .and_then(|c| c.current_encoder())
+                    .and_then(|e| self.card.get_encoder(e).ok())
+                    .and_then(|e| e.crtc())
+                    == Some(self.crtc)
+            })
+            .collect()
+    }
+
+    /// Set the connector's property called `name`; false where it has none.
+    fn set_connector_property(&self, connector: connector::Handle, name: &str, value: u64) -> bool {
+        let Ok(props) = self.card.get_properties(connector) else {
+            return false;
+        };
+        let (ids, _) = props.as_props_and_values();
+        for &id in ids {
+            let Ok(info) = self.card.get_property(id) else {
+                continue;
+            };
+            if info.name().to_bytes() == name.as_bytes() {
+                return self.card.set_property(connector, id, value).is_ok();
+            }
+        }
+        false
+    }
+
     /// Show framebuffer `fb`: flipped to at the next refresh, after the
     /// flip before it has landed, as `present` shows a dumb buffer.
     pub(super) fn flip_to(&mut self, fb: framebuffer::Handle) {
+        if self.asleep {
+            return;
+        }
         self.wait_for_flip();
         if self.reasserted(fb) {
             return;
@@ -329,8 +416,12 @@ impl Display {
         buf: &[u32],
         w: usize,
         h: usize,
+        turns: u8,
         overlay: impl FnOnce(&mut [u8], usize, usize, usize),
     ) {
+        if self.asleep {
+            return;
+        }
         self.wait_for_flip();
 
         let target = if self.flipping { 1 - self.front } else { self.front };
@@ -339,9 +430,13 @@ impl Display {
         let pitch = frame.mem.pitch();
         let bytes = frame.mem.bytes();
 
+        // Turned, pixel by pixel (see `turn`).
+        if turns % 4 != 0 {
+            super::turn::copy_turned(buf, (w, h), bytes, pitch, (sw, sh), turns);
+        }
         // Row by row: the buffer's pitch may be wider than the screen, and
         // the frame Shine drew may not be the screen's size (yet).
-        let cw = w.min(sw);
+        let cw = if turns % 4 != 0 { 0 } else { w.min(sw) };
         for y in 0..h.min(sh) {
             let src = &buf[y * w..y * w + cw];
             let dst = &mut bytes[y * pitch..y * pitch + cw * 4];

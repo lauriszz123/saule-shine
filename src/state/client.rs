@@ -36,6 +36,9 @@ struct Input {
     /// what the server last said, or what the environment said at the
     /// start (`SHINE_SCALE`, which a server sets for what it starts).
     scale: f64,
+    /// How far in from each edge the content keeps (`Compositor.setInsets`):
+    /// top, right, bottom, left.
+    insets: (f64, f64, f64, f64),
     /// Asked to close while the program holds closing: for the next poll.
     close_asked: bool,
     focused: bool,
@@ -43,6 +46,9 @@ struct Input {
     buttons: super::input::Buttons,
     /// Wheel movement taken in during the current pump.
     wheel: (f64, f64),
+    /// A pinch taken in during the current pump: the scale, and about
+    /// where.
+    zoom: Option<(f64, f64, f64)>,
     held: Vec<Key>,
 }
 
@@ -93,6 +99,12 @@ impl Handler for Events<'_> {
                     input.size = (w as usize, h as usize);
                 }
             }
+            ("insets", [top, right, bottom, left]) => {
+                if let (Some(t), Some(r), Some(b), Some(l)) = (float(top), float(right), float(bottom), float(left)) {
+                    let keep = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    input.insets = (keep(t), keep(r), keep(b), keep(l));
+                }
+            }
             ("key", [Wire::Str(name), down, ..]) => {
                 if let Some(key) = keyboard::parse_key(name) {
                     let down = boolean(down);
@@ -129,6 +141,7 @@ impl Handler for Events<'_> {
                 }
             }
             ("leave", []) => input.pointer = None,
+            ("touch", [touching]) => crate::pointer::set_touching(boolean(touching)),
             ("button", [b, down]) => {
                 if let Some(b) = int(b)
                     && (1..=3).contains(&b)
@@ -139,6 +152,15 @@ impl Handler for Events<'_> {
             ("wheel", [dx, dy]) => {
                 input.wheel.0 += float(dx).unwrap_or(0.0);
                 input.wheel.1 += float(dy).unwrap_or(0.0);
+            }
+            ("zoom", [scale, x, y]) => {
+                if let (Some(scale), Some(x), Some(y)) = (float(scale), float(x), float(y))
+                    && scale.is_finite()
+                    && scale > 0.0
+                {
+                    let before = input.zoom.map_or(1.0, |(b, _, _)| b);
+                    input.zoom = Some((before * scale, x, y));
+                }
             }
             ("focus", [focused]) => {
                 input.focused = boolean(focused);
@@ -192,6 +214,8 @@ pub(crate) struct Client {
     frame: Option<Frame>,
     /// The wheel movement of the last pump, as the engine reads it.
     wheel: (f64, f64),
+    /// The pinch of the last pump.
+    zoom: Option<(f64, f64, f64)>,
     /// The GPU the renderer draws with, when there is one.
     gpu: Option<std::rc::Rc<crate::gpu::Device>>,
     /// The chip's trial, while this program is one (`gpu::trial`): until
@@ -268,6 +292,7 @@ impl Client {
             input,
             frame: None,
             wheel: (0.0, 0.0),
+            zoom: None,
             gpu,
             #[cfg(target_os = "linux")]
             trial,
@@ -502,6 +527,10 @@ impl Backend for Client {
         self.input.scale
     }
 
+    fn insets(&self) -> (f64, f64, f64, f64) {
+        self.input.insets
+    }
+
     fn backing_scale(&self) -> f64 {
         1.0
     }
@@ -526,6 +555,7 @@ impl Backend for Client {
         // that wait were thrown away by the next pump, and the busier the
         // server, the more of a scroll was lost.
         self.wheel = std::mem::take(&mut self.input.wheel);
+        self.zoom = self.input.zoom.take();
     }
 
     /// Everything the server sends comes down the one connection, input
@@ -557,6 +587,7 @@ impl Backend for Client {
             self.input.open = false;
         }
         self.wheel = std::mem::take(&mut self.input.wheel);
+        self.zoom = self.input.zoom.take();
         true
     }
 
@@ -616,6 +647,10 @@ impl Backend for Client {
 
     fn wheel(&self) -> (f64, f64) {
         self.wheel
+    }
+
+    fn zoom(&self) -> Option<(f64, f64, f64)> {
+        self.zoom
     }
 
     fn is_active(&mut self) -> bool {
