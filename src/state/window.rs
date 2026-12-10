@@ -170,6 +170,10 @@ impl Engine {
         self.backend.set_title(title);
     }
 
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.backend.set_fullscreen(on);
+    }
+
     pub fn position(&self) -> (i64, i64) {
         self.backend.position()
     }

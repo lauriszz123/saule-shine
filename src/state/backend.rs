@@ -143,6 +143,11 @@ pub(crate) trait Backend {
     /// where there is no keyboard. Nothing elsewhere.
     fn text_input(&mut self, _wanted: bool) {}
 
+    /// The program wants its window to fill the screen (a video played
+    /// full screen), or no longer does: a display server it is a window
+    /// of decides. Nothing elsewhere.
+    fn set_fullscreen(&mut self, _on: bool) {}
+
     fn position(&self) -> (i64, i64);
 
     fn set_position(&mut self, x: i64, y: i64);

@@ -79,6 +79,14 @@ fn window_set_position(x: i64, y: i64) -> Result<(), String> {
     state::with(|e| e.set_position(x, y))
 }
 
+/// `Window.setFullscreen(on)` — ask for the window to fill the screen, or
+/// to be a window again: what a display server the window is in decides
+/// (a window manager on Shine's compositor). Nothing elsewhere.
+#[saule_export(class = "Window", name = "setFullscreen")]
+fn window_set_fullscreen(on: bool) -> Result<(), String> {
+    state::with(|e| e.set_fullscreen(on))
+}
+
 /// `Window.setTopmost(topmost)` — keep the window above the others.
 #[saule_export(class = "Window", name = "setTopmost")]
 fn window_set_topmost(topmost: bool) -> Result<(), String> {

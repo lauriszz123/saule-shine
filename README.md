@@ -301,7 +301,7 @@ is all a game loop reading held keys needs.
 
 **Geometry** — `getSize()`, `getPosition()`, `setPosition(x, y)`
 
-**Chrome** — `setTitle(title)`, `setTopmost(topmost)`, `isFocused()`
+**Chrome** — `setTitle(title)`, `setTopmost(topmost)`, `setFullscreen(on)`, `isFocused()`
 
 **Density** — `getScale()`
 

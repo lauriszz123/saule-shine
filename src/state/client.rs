@@ -720,6 +720,10 @@ impl Backend for Client {
         self.tell("setTitle", vec![Wire::Str(title.to_string())]);
     }
 
+    fn set_fullscreen(&mut self, on: bool) {
+        self.tell("setFullscreen", vec![Wire::Bool(on)]);
+    }
+
     // Where a window sits, and whether it is on top, is the server's
     // decision — in a tiling layout there is no choosing.
     fn position(&self) -> (i64, i64) {
