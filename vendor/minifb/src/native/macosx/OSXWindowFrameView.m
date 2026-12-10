@@ -346,7 +346,10 @@ uint32_t upper_power_of_two(uint32_t v) {
 - (void)mouseDown:(NSEvent*)event {
     (void)event;
     OSXWindow* window = (OSXWindow*)[self window];
-    window->shared_data->mouse_state[0] = 1;
+    if (window->shared_data->mouse_state[0] != 1) {
+        window->shared_data->mouse_state[0] = 1;
+        window->shared_data->mouse_changes[0] += 1;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -354,7 +357,10 @@ uint32_t upper_power_of_two(uint32_t v) {
 - (void)mouseUp:(NSEvent*)event {
     (void)event;
     OSXWindow* window = (OSXWindow*)[self window];
-    window->shared_data->mouse_state[0] = 0;
+    if (window->shared_data->mouse_state[0] != 0) {
+        window->shared_data->mouse_state[0] = 0;
+        window->shared_data->mouse_changes[0] += 1;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -362,7 +368,10 @@ uint32_t upper_power_of_two(uint32_t v) {
 - (void)rightMouseDown:(NSEvent*)event {
     (void)event;
     OSXWindow* window = (OSXWindow*)[self window];
-    window->shared_data->mouse_state[2] = 1;
+    if (window->shared_data->mouse_state[2] != 1) {
+        window->shared_data->mouse_state[2] = 1;
+        window->shared_data->mouse_changes[2] += 1;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -370,7 +379,10 @@ uint32_t upper_power_of_two(uint32_t v) {
 - (void)rightMouseUp:(NSEvent*)event {
     (void)event;
     OSXWindow* window = (OSXWindow*)[self window];
-    window->shared_data->mouse_state[2] = 0;
+    if (window->shared_data->mouse_state[2] != 0) {
+        window->shared_data->mouse_state[2] = 0;
+        window->shared_data->mouse_changes[2] += 1;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -215,6 +215,9 @@ pub struct SharedData {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub state: [u8; 8],
+    /// Shine patch: how many times each button went down or up
+    /// (`mouse_changes` on the Objective-C side).
+    pub changes: [u32; 8],
 }
 
 pub struct Window {
@@ -226,6 +229,10 @@ pub struct Window {
     update_rate: UpdateRate,
     pub has_set_data: bool,
     menus: Vec<MenuHandle>,
+    /// Shine patch: the button changes already handed out, and where each
+    /// button was after them (`take_mouse_button_changes`).
+    changes_seen: [u32; 3],
+    down_seen: [bool; 3],
 }
 
 unsafe extern "C" fn key_callback(window: *mut c_void, key: i32, state: i32) {
@@ -322,6 +329,8 @@ impl Window {
                 update_rate: UpdateRate::new(),
                 has_set_data: false,
                 menus: Vec::new(),
+                changes_seen: [0; 3],
+                down_seen: [false; 3],
             })
         }
     }
@@ -454,6 +463,35 @@ impl Window {
         } else {
             None
         }
+    }
+
+    /// Shine patch: every button change since the last call, oldest first,
+    /// `true` for a press. The view counts them; a button that went down
+    /// and up inside one update is both here. The level now has the last
+    /// word, should more have come than are counted.
+    pub fn take_mouse_button_changes(&mut self) -> Vec<(MouseButton, bool)> {
+        let mut out = Vec::new();
+        for (slot, button) in [
+            (0, MouseButton::Left),
+            (1, MouseButton::Middle),
+            (2, MouseButton::Right),
+        ] {
+            let total = self.shared_data.changes[slot];
+            let count = total.wrapping_sub(self.changes_seen[slot]).min(8);
+            self.changes_seen[slot] = total;
+            let mut down = self.down_seen[slot];
+            for _ in 0..count {
+                down = !down;
+                out.push((button, down));
+            }
+            let now = self.shared_data.state[slot] > 0;
+            if down != now {
+                down = now;
+                out.push((button, down));
+            }
+            self.down_seen[slot] = down;
+        }
+        out
     }
 
     #[inline]

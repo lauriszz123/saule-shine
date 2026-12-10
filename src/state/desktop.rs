@@ -170,6 +170,12 @@ impl Desktop {
             };
             self.buttons.set(slot, down);
         }
+        // Where each button is now has the last word: on a backend that
+        // records no changes (Windows, Wayland) it is all there is, and
+        // the buttons had never gone down there at all.
+        for (slot, button) in [(0, MouseButton::Left), (1, MouseButton::Right), (2, MouseButton::Middle)] {
+            self.buttons.set(slot, self.window.get_mouse_down(button));
+        }
         self.close_asked += self.window.take_close_requests();
         self.read_wheel();
     }

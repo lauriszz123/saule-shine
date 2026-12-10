@@ -10,6 +10,10 @@ typedef struct SharedData {
     float scroll_x;
     float scroll_y;
     unsigned char mouse_state[8];
+    // Shine patch: how many times each button has gone down or up, so a
+    // press and release handled inside one update still leave a trace
+    // (`mouse_state` shows only where they ended).
+    unsigned int mouse_changes[8];
 } SharedData;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

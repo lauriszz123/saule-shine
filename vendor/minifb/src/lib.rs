@@ -698,14 +698,16 @@ impl Window {
     /// Shine patch: every mouse button change since the last call, oldest
     /// first, `true` for a press. A press and release handled inside one
     /// `update` are both here, where `get_mouse_down` shows only the end
-    /// state. Empty on backends that do not record them (all but X11).
+    /// state. Empty on backends that do not record them (all but X11 and
+    /// macOS).
     pub fn take_mouse_button_changes(&mut self) -> Vec<(MouseButton, bool)> {
         #[cfg(any(
             target_os = "linux",
             target_os = "freebsd",
             target_os = "dragonfly",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            target_os = "macos"
         ))]
         {
             self.0.take_mouse_button_changes()
@@ -715,7 +717,8 @@ impl Window {
             target_os = "freebsd",
             target_os = "dragonfly",
             target_os = "netbsd",
-            target_os = "openbsd"
+            target_os = "openbsd",
+            target_os = "macos"
         )))]
         {
             Vec::new()
