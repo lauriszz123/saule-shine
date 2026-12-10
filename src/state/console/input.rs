@@ -617,8 +617,10 @@ impl Input {
 
         self.wheel = self.wheel_acc;
         self.wheel_acc = (0.0, 0.0);
-        self.zoom = self.zoom_acc.take();
-        if self.zoom.is_some() {
+        // Added to what the program has not seen (see `Backend::zoom`).
+        if let Some((by, about)) = self.zoom_acc.take() {
+            let before = self.zoom.map_or(1.0, |(b, _)| b);
+            self.zoom = Some((before * by, about));
             self.happened += 1;
         }
         if self.wheel != (0.0, 0.0) {
@@ -684,6 +686,15 @@ impl Input {
     fn report(&mut self, device: usize, at: f64) {
         if let Some(fingers) = &mut self.devices[device].fingers {
             let done = fingers.report();
+            let held = fingers.held();
+            let points = held
+                .into_iter()
+                .map(|(id, at)| {
+                    let (x, y) = self.screen_point(device, at);
+                    (id as i64, x, y)
+                })
+                .collect();
+            crate::pointer::set_fingers(points);
             self.fingers_did(device, done);
             return;
         }

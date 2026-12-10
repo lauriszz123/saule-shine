@@ -137,6 +137,12 @@ impl Fingers {
         }
     }
 
+    /// The fingers down now: the number each has, and where it is (in the
+    /// screen's own units).
+    pub(super) fn held(&self) -> Vec<(i32, (i32, i32))> {
+        (0..SLOTS).filter(|&s| self.down(s)).map(|s| (self.ids[s], self.at[s])).collect()
+    }
+
     fn down(&self, slot: usize) -> bool {
         self.ids[slot] >= 0
     }

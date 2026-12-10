@@ -374,6 +374,10 @@ impl Backend for Console {
         self.input.zoom.map(|(scale, (x, y))| (scale, x, y))
     }
 
+    fn zoom_seen(&mut self) {
+        self.input.zoom = None;
+    }
+
     fn is_active(&mut self) -> bool {
         true
     }

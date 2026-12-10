@@ -121,11 +121,17 @@ pub(crate) trait Backend {
     /// (`1.0` per click, positive `y` away from the user).
     fn wheel(&self) -> (f64, f64);
 
-    /// Two fingers drawn apart or together by the last pump: the scale
-    /// (above 1 apart) and about where. Only a touchscreen's.
+    /// Two fingers drawn apart or together since the program last saw it
+    /// (`zoom_seen`): the scale (above 1 apart) and about where. Only a
+    /// touchscreen's. Pumps add to it; one pump does not put another's
+    /// pinch aside.
     fn zoom(&self) -> Option<(f64, f64, f64)> {
         None
     }
+
+    /// The program has the pinch (`zoom`) as an event: what comes next is
+    /// a new one.
+    fn zoom_seen(&mut self) {}
 
     /// Whether the window has keyboard focus.
     fn is_active(&mut self) -> bool;

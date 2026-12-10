@@ -381,6 +381,38 @@ pub(crate) fn set_touching(touching: bool) {
     }
 }
 
+/// Each finger on a touchscreen now, by itself: its number (the same
+/// while it stays down) and where it is, in window pixels. The pointer
+/// follows one finger at a time (a second lets go of the first, as typing
+/// fast needs); something held by one finger while another taps, as a
+/// game's controls are, needs them all.
+static FINGERS: std::sync::Mutex<Vec<(i64, f64, f64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn set_fingers(fingers: Vec<(i64, f64, f64)>) {
+    if let Ok(mut held) = FINGERS.lock() {
+        *held = fingers;
+    }
+}
+
+/// `Mouse.fingers()` — how many fingers are on the touchscreen now (0
+/// where Shine is not told of them one by one: in a window).
+#[saule_export(class = "Mouse", name = "fingers")]
+fn mouse_fingers() -> i64 {
+    FINGERS.lock().map(|f| f.len() as i64).unwrap_or(0)
+}
+
+/// `Mouse.finger(i)` — the `i`th finger on the touchscreen, from 1: its
+/// number, the same while it stays down, and its x and y in window
+/// pixels; (-1, 0, 0) past the last.
+#[saule_export(class = "Mouse", name = "finger")]
+fn mouse_finger(i: i64) -> (f64, f64, f64) {
+    FINGERS
+        .lock()
+        .ok()
+        .and_then(|f| f.get((i - 1).max(0) as usize).copied().filter(|_| i >= 1))
+        .map_or((-1.0, 0.0, 0.0), |(id, x, y)| (id as f64, x, y))
+}
+
 /// `Mouse.isTouch()` — whether the pointer is a finger on a touchscreen:
 /// the last press or move came from one. A drag that would select with a
 /// mouse can scroll with a finger.

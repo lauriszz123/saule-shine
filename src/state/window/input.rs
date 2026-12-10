@@ -200,6 +200,7 @@ impl Engine {
         }
         if let Some((scale, x, y)) = self.backend.zoom() {
             self.events.push(Event::Zoomed { scale, x, y });
+            self.backend.zoom_seen();
         }
 
         for message in keyboard::drain_messages() {

@@ -236,6 +236,34 @@ pub(crate) struct Client {
     share: bool,
 }
 
+/// `SHINE_WINDOW_SIZE` ("width height") and `SHINE_WINDOW_INSETS` ("top
+/// right bottom left"), for the first window opened only: a later one is
+/// the app's own (a second window, or one opened again).
+fn first_window() -> Option<(usize, usize, (f64, f64, f64, f64))> {
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let numbers = |name: &str| -> Vec<f64> {
+        std::env::var(name)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|n| n.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .collect()
+    };
+    let size = numbers("SHINE_WINDOW_SIZE");
+    let [w, h] = size[..] else { return None };
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let insets = match numbers("SHINE_WINDOW_INSETS")[..] {
+        [t, r, b, l] => (t, r, b, l),
+        _ => (0.0, 0.0, 0.0, 0.0),
+    };
+    Some((w as usize, h as usize, insets))
+}
+
 impl Client {
     pub(crate) fn open(
         service: &str,
@@ -245,6 +273,15 @@ impl Client {
         resizable: bool,
     ) -> Result<Client, String> {
         let fail = |e: &dyn std::fmt::Display| format!("Window.create: display `{service}`: {e}");
+        // The size the window manager will give the app's first window,
+        // and how much of it is under its bars, where it said
+        // (`SHINE_WINDOW_SIZE`, `SHINE_WINDOW_INSETS`, in pixels): the
+        // app lays itself out once, at that size, not at the one it asks
+        // for and then again at the one it is given.
+        let (width, height, insets) = match first_window() {
+            Some((w, h, insets)) if resizable => (w, h, insets),
+            _ => (width, height, (0.0, 0.0, 0.0, 0.0)),
+        };
         let mut looper = Looper::new();
         let conn = looper.connect(service).map_err(|e| fail(&e))?;
         let mut input = Input {
@@ -260,6 +297,7 @@ impl Client {
             },
             close_asked: false,
             focused: true,
+            insets,
             ..Input::default()
         };
         let reply = looper
@@ -510,6 +548,19 @@ impl Client {
     }
 }
 
+impl Client {
+    /// The pinch that came in this pump, added to what the program has
+    /// not seen yet. A frame is sent with a pump of its own, and the next
+    /// frame's pump took the place of what it had brought: a pinch lost
+    /// half its steps, and went half as far as the fingers.
+    fn add_zoom(&mut self) {
+        if let Some((scale, x, y)) = self.input.zoom.take() {
+            let before = self.zoom.map_or(1.0, |(b, _, _)| b);
+            self.zoom = Some((before * scale, x, y));
+        }
+    }
+}
+
 impl Backend for Client {
     fn is_open(&self) -> bool {
         self.input.open
@@ -555,7 +606,7 @@ impl Backend for Client {
         // that wait were thrown away by the next pump, and the busier the
         // server, the more of a scroll was lost.
         self.wheel = std::mem::take(&mut self.input.wheel);
-        self.zoom = self.input.zoom.take();
+        self.add_zoom();
     }
 
     /// Everything the server sends comes down the one connection, input
@@ -587,7 +638,7 @@ impl Backend for Client {
             self.input.open = false;
         }
         self.wheel = std::mem::take(&mut self.input.wheel);
-        self.zoom = self.input.zoom.take();
+        self.add_zoom();
         true
     }
 
@@ -651,6 +702,10 @@ impl Backend for Client {
 
     fn zoom(&self) -> Option<(f64, f64, f64)> {
         self.zoom
+    }
+
+    fn zoom_seen(&mut self) {
+        self.zoom = None;
     }
 
     fn is_active(&mut self) -> bool {
