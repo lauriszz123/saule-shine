@@ -248,6 +248,16 @@ impl Font {
     pub fn get_size(&self) -> f64 {
         self.size
     }
+
+    /// Draw its text with these OpenType features of the face, as CSS
+    /// writes them, separated by commas or spaces: "tnum" for figures all
+    /// as wide as each other (a table's numbers), "smcp" for small
+    /// capitals, "liga=0" for no ligatures. Unknown ones are left out, and
+    /// a face without one draws as it did; "" for none again. Every line
+    /// is shaped while it has any, which costs more than plain text.
+    pub fn set_features(&self, features: &str) -> Result<(), String> {
+        state::draw(|gfx| gfx.with_font(self.handle, |f| f.set_features(features)))?
+    }
 }
 
 // ---------------------------------------------------------------------------

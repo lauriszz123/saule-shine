@@ -52,6 +52,13 @@ minifb = { version = "0.28", default-features = false, features = ["x11"] }
 # engine pairs it with a host-font lookup (see `src/font.rs`) so text works
 # without shipping a typeface.
 fontdue = "0.9"
+# Shaping, for text that cannot be drawn a character at a time: Arabic's
+# joined letters, marks over letters, OpenType features (`src/font.rs`).
+# Pure Rust, on the same ttf-parser fontdue reads faces with.
+rustybuzz = "0.20"
+# Right-to-left text (Hebrew, Arabic) mixed with left-to-right, put in
+# the order it is shown in.
+unicode-bidi = "0.3"
 # PNG decoding for `Graphics.newImage`. Pure Rust, so image support costs no
 # system dependency, matching fontdue's role for text.
 png = "0.17"

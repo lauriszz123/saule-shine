@@ -22,11 +22,32 @@
 //! the first face that has it, not every face the host has. Parsing a face
 //! reads all its outlines, which for a CJK or emoji collection is a long
 //! pause (a third of a second on a fast desktop, seconds on macOS's chain).
+//!
+//! ## Shaping
+//!
+//! Most text is drawn a character at a time: each character's glyph, at
+//! the pen, kerned against the one before. Text that cannot be (Arabic,
+//! whose letters join and take another form by where they are in a word;
+//! Hebrew and Arabic, written right to left, mixed with Latin and digits
+//! that are not; scripts whose marks sit over the letter before; and text
+//! asking for OpenType features, such as tabular figures) is shaped
+//! instead ([`FontRes::layout_shaped`]): put in display order by the
+//! Unicode bidirectional algorithm ([`unicode_bidi`]), then shaped run by
+//! run, a face at a time, by [`rustybuzz`]. A line is shaped only when it
+//! has something that needs it, so Latin and CJK text costs what it did.
+//!
+//! A shaped glyph is a glyph of a face, not of a character. It is cached
+//! and drawn as a character all the same: one from the last private use
+//! plane (U+100000 on), given to it by the font object the first time it
+//! is drawn there, with its place above or below the line kept in its
+//! cached glyph. Everything that draws text (the glyph atlas, the GPU's
+//! kept runs, the processor's blits) takes it as it takes any character.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use fontdue::{Font, FontSettings};
+use unicode_bidi::BidiInfo;
 
 use crate::raster::Mask;
 
@@ -54,6 +75,15 @@ pub struct FontRes {
     ascent: f64,
     line_height: f64,
     cache: HashMap<char, Glyph>,
+    /// The file the face was read from: what shaping reads, as the whole
+    /// file (`whole`) where the face is its common part.
+    path: String,
+    /// OpenType features every line is shaped with ([`FontRes::set_features`]):
+    /// with any, every line is shaped.
+    features: Vec<rustybuzz::Feature>,
+    /// The glyphs shaping has drawn in this font, by face, glyph and place
+    /// above the line: the character each is cached and drawn as.
+    shaped: HashMap<(usize, u16, i32), char>,
 }
 
 impl FontRes {
@@ -64,19 +94,19 @@ impl FontRes {
         if size > SHARED_LIMIT {
             // Too large for the shared parse to draw well: one of its own.
             let face = Arc::new(parse_face(&read_font(path)?, size)?);
-            return Ok(Self::with_face(face, size));
+            return Ok(Self::with_face(face, size, path));
         }
         if let Some(part) = common_part(path) {
             if let Ok(face) = shared_face(&part) {
-                let mut font = Self::with_face(face, size);
+                let mut font = Self::with_face(face, size, path);
                 font.whole = Some(path.to_string());
                 return Ok(font);
             }
         }
-        Ok(Self::with_face(shared_face(path)?, size))
+        Ok(Self::with_face(shared_face(path)?, size, path))
     }
 
-    fn with_face(face: Arc<Font>, size: f32) -> Self {
+    fn with_face(face: Arc<Font>, size: f32, path: &str) -> Self {
         // `horizontal_line_metrics` is absent on fonts without an `hhea`
         // table; fall back to the usual 80/20 split of the em box.
         let (ascent, line_height) = match face.horizontal_line_metrics(size) {
@@ -94,7 +124,22 @@ impl FontRes {
             ascent,
             line_height,
             cache: HashMap::new(),
+            path: path.to_string(),
+            features: Vec::new(),
+            shaped: HashMap::new(),
         }
+    }
+
+    /// Shape every line with these OpenType features, written as CSS
+    /// writes them, separated by commas or spaces: "tnum" (tabular
+    /// figures), "smcp", "liga=0", "ss01". Unknown ones are left out;
+    /// "" for none, which leaves text unshaped unless it needs shaping.
+    pub fn set_features(&mut self, features: &str) {
+        self.features = features
+            .split([',', ' '])
+            .filter(|f| !f.is_empty())
+            .filter_map(|f| f.parse::<rustybuzz::Feature>().ok())
+            .collect();
     }
 
     /// Distance from the top of a line to its baseline.
@@ -167,6 +212,9 @@ impl FontRes {
     /// allocation once the buffer has grown.
     pub fn layout_into(&mut self, text: &str, out: &mut Vec<(char, f64)>) -> f64 {
         out.clear();
+        if self.wants_shaping(text) {
+            return self.layout_shaped(text, out);
+        }
         out.reserve(text.len());
         let mut pen = 0.0;
         let mut prev: Option<char> = None;
@@ -199,6 +247,10 @@ impl FontRes {
     /// Layout is run for every text view on every frame, and measurement is
     /// most of it — this is the same arithmetic with nothing to write down.
     pub fn measure_line(&mut self, text: &str) -> f64 {
+        if self.wants_shaping(text) {
+            let mut glyphs = Vec::new();
+            return self.layout_shaped(text, &mut glyphs);
+        }
         let mut pen = 0.0;
         let mut prev: Option<char> = None;
         for ch in text.chars() {
@@ -213,6 +265,149 @@ impl FontRes {
             prev = Some(ch);
         }
         pen
+    }
+
+    /// Whether `text` is shaped rather than laid out a character at a time.
+    fn wants_shaping(&self, text: &str) -> bool {
+        !self.features.is_empty() || (!text.is_ascii() && text.chars().any(needs_shaping))
+    }
+
+    /// Lay a line out shaped (see the module's notes): in display order,
+    /// a run of one direction at a time, each a face at a time.
+    fn layout_shaped(&mut self, text: &str, out: &mut Vec<(char, f64)>) -> f64 {
+        let owned;
+        let text = if text.contains('\r') {
+            owned = text.replace('\r', "");
+            owned.as_str()
+        } else {
+            text
+        };
+        let mut pen = 0.0;
+        let bidi = BidiInfo::new(text, None);
+        for para in &bidi.paragraphs {
+            let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+            for run in runs {
+                let rtl = levels[run.start].is_rtl();
+                let mut pieces = self.pieces(&text[run.clone()]);
+                // The pieces of a run written right to left go right to
+                // left too.
+                if rtl {
+                    pieces.reverse();
+                }
+                for (path, range) in pieces {
+                    let piece = &text[run.start + range.start..run.start + range.end];
+                    pen = self.shape_piece(&path, piece, rtl, pen, out);
+                }
+            }
+        }
+        pen
+    }
+
+    /// `run` split where the face drawing it changes, with each piece's
+    /// face file: this font's (the whole file, where it is a common part)
+    /// wherever it has the character, else the first fallback that has.
+    /// Characters with no glyph of their own (joiners, direction marks)
+    /// stay with the piece they are in.
+    fn pieces(&self, run: &str) -> Vec<(String, std::ops::Range<usize>)> {
+        let own = self.whole.clone().unwrap_or_else(|| self.path.clone());
+        let mut pieces: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+        for (at, ch) in run.char_indices() {
+            let end = at + ch.len_utf8();
+            let path = if is_invisible(ch) {
+                None
+            } else if self.face.has_glyph(ch)
+                || self.whole.as_deref().and_then(|w| shared_face(w).ok()).is_some_and(|f| f.has_glyph(ch))
+            {
+                Some(own.clone())
+            } else {
+                Some(fallback_path_for(ch).map(str::to_string).unwrap_or_else(|| own.clone()))
+            };
+            match (pieces.last_mut(), path) {
+                (Some(last), None) => last.1.end = end,
+                (Some(last), Some(path)) if last.0 == path => last.1.end = end,
+                (_, path) => pieces.push((path.unwrap_or_else(|| own.clone()), at..end)),
+            }
+        }
+        pieces
+    }
+
+    /// Shape `piece`, all in the face in the file at `path` and one
+    /// direction, onto `out` from `pen`; where the pen ends.
+    fn shape_piece(&mut self, path: &str, piece: &str, rtl: bool, mut pen: f64, out: &mut Vec<(char, f64)>) -> f64 {
+        let Some((slot, raster)) = shaping_face(path) else {
+            return pen;
+        };
+        let faces = SHAPING.lock().unwrap_or_else(|e| e.into_inner());
+        let face = &faces[slot].face;
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(piece);
+        buffer.set_direction(if rtl {
+            rustybuzz::Direction::RightToLeft
+        } else {
+            rustybuzz::Direction::LeftToRight
+        });
+        buffer.guess_segment_properties();
+        let shaped = rustybuzz::shape(face, &self.features, buffer);
+        let scale = self.size as f64 / face.units_per_em() as f64;
+        let placed: Vec<(u16, f64, f64, f64)> = shaped
+            .glyph_infos()
+            .iter()
+            .zip(shaped.glyph_positions())
+            .map(|(info, at)| {
+                (
+                    info.glyph_id as u16,
+                    at.x_offset as f64 * scale,
+                    -(at.y_offset as f64) * scale,
+                    at.x_advance as f64 * scale,
+                )
+            })
+            .collect();
+        drop(faces);
+        for (glyph, dx, dy, advance) in placed {
+            if let Some(key) = self.shaped_glyph(slot, glyph, dy, &raster) {
+                out.push((key, pen + dx));
+            }
+            pen += advance;
+        }
+        pen
+    }
+
+    /// The character glyph `glyph` of the face in `slot` is drawn as, `dy`
+    /// below the line (above where negative), rasterized and cached the
+    /// first time; none once the private use plane is used up.
+    fn shaped_glyph(&mut self, slot: usize, glyph: u16, dy: f64, raster: &Font) -> Option<char> {
+        // To a quarter of a pixel: a mark's place, not each fraction of it.
+        let lift = (dy * 4.0).round() as i32;
+        if let Some(&key) = self.shaped.get(&(slot, glyph, lift)) {
+            return Some(key);
+        }
+        let key = char::from_u32(SHAPED_FIRST + self.shaped.len() as u32).filter(|c| (*c as u32) <= SHAPED_LAST)?;
+        let (metrics, data) = raster.rasterize_indexed(glyph, self.size);
+        self.cache.insert(
+            key,
+            Glyph {
+                mask: Mask {
+                    data,
+                    w: metrics.width,
+                    h: metrics.height,
+                },
+                left: metrics.xmin as f64,
+                top: -((metrics.height as i32 + metrics.ymin) as f64) + lift as f64 / 4.0,
+                advance: metrics.advance_width as f64,
+            },
+        );
+        self.shaped.insert((slot, glyph, lift), key);
+        Some(key)
+    }
+
+    /// The character the glyph `ch` stands alone as was drawn as, shaped
+    /// in this font: for tests, which know the letter, not the glyph.
+    #[cfg(test)]
+    fn shaped_char_of(&mut self, ch: char) -> Option<char> {
+        let path = self.whole.clone().unwrap_or_else(|| self.path.clone());
+        let (slot, raster) = shaping_face(&path)?;
+        let glyph = raster.lookup_glyph_index(ch);
+        self.shaped.iter().find(|((s, g, _), _)| *s == slot && *g == glyph).map(|(_, &key)| key)
     }
 
     /// The advance width of `text`, taking the widest line.
@@ -446,6 +641,80 @@ fn fallback_from(
         }
     }
     None
+}
+
+/// The file of the first fallback face that has `ch`.
+fn fallback_path_for(ch: char) -> Option<&'static str> {
+    let face = fallback_for(ch)?;
+    let candidates = fallback_candidates();
+    let chain = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    chain
+        .iter()
+        .position(|f| f.as_ref().is_some_and(|f| Arc::ptr_eq(f, &face)))
+        .map(|i| candidates[i])
+}
+
+/// The characters shaped glyphs are drawn as: the last private use plane.
+const SHAPED_FIRST: u32 = 0x10_0000;
+const SHAPED_LAST: u32 = 0x10_FFFD;
+
+/// A face as shaping reads it: its file, kept for as long as the program
+/// runs (a face is shaped with for as long as text in it is drawn).
+struct ShapingFace {
+    path: String,
+    face: rustybuzz::Face<'static>,
+}
+
+/// The faces shaped with so far, by slot: read the first time a line
+/// needs one, so a program that draws no such text reads none.
+static SHAPING: Mutex<Vec<ShapingFace>> = Mutex::new(Vec::new());
+
+/// The slot of the face in the file at `path` among [`SHAPING`]'s, read
+/// the first time; and the face it is rasterized from, whose glyphs are
+/// numbered as the shaper's are (the same file).
+fn shaping_face(path: &str) -> Option<(usize, Arc<Font>)> {
+    let raster = shared_face(path).ok()?;
+    let mut faces = SHAPING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = faces.iter().position(|f| f.path == path) {
+        return Some((slot, raster));
+    }
+    let bytes: &'static [u8] = Box::leak(read_font(path).ok()?.into_boxed_slice());
+    let face = rustybuzz::Face::from_slice(bytes, 0)?;
+    faces.push(ShapingFace { path: path.to_string(), face });
+    Some((faces.len() - 1, raster))
+}
+
+/// Whether `ch` needs a line shaped: a letter of a script written right
+/// to left, or one whose letters join or reorder, or a mark set over the
+/// letter before, or a mark that changes the direction or joining.
+fn needs_shaping(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x08FF
+            | 0x0900..=0x0DFF
+            | 0x0E00..=0x0FFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200F
+            | 0x202A..=0x202E
+            | 0x2066..=0x2069
+            | 0x20D0..=0x20FF
+            | 0xFB1D..=0xFDFF
+            | 0xFE20..=0xFE2F
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
+
+/// Characters drawn as nothing that steer shaping (joiners, direction
+/// marks and isolates, the byte order mark).
+fn is_invisible(ch: char) -> bool {
+    matches!(ch as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
 }
 
 /// Drop a line's trailing spaces, which are layout artefacts rather than text.
@@ -752,6 +1021,77 @@ mod tests {
     /// with no fonts installed (bare CI containers).
     fn font(size: f64) -> Option<FontRes> {
         load_default(size)
+    }
+
+    /// DejaVu Sans, which has Hebrew and Arabic: none on a host without it.
+    fn dejavu(size: f64) -> Option<FontRes> {
+        FontRes::from_file("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", size).ok()
+    }
+
+    #[test]
+    fn latin_is_not_shaped() {
+        let Some(mut f) = font(16.0) else {
+            return;
+        };
+        let (glyphs, _) = f.layout("Hello, world");
+        assert!(glyphs.iter().all(|(ch, _)| (*ch as u32) < SHAPED_FIRST));
+        assert!(f.shaped.is_empty());
+    }
+
+    #[test]
+    fn hebrew_is_laid_out_right_to_left() {
+        let Some(mut f) = dejavu(16.0) else {
+            return;
+        };
+        // Shalom: shin, lamed, vav, final mem. Drawn from the left, the
+        // last letter comes first.
+        let (glyphs, width) = f.layout("\u{05E9}\u{05DC}\u{05D5}\u{05DD}");
+        assert_eq!(glyphs.len(), 4);
+        assert!(width > 0.0);
+        let mem = f.shaped_char_of('\u{05DD}');
+        let shin = f.shaped_char_of('\u{05E9}');
+        assert_eq!(Some(glyphs[0].0), mem);
+        assert_eq!(Some(glyphs[3].0), shin);
+        // Left to right on the page all the same.
+        assert!(glyphs.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    #[test]
+    fn latin_before_hebrew_stays_first() {
+        let Some(mut f) = dejavu(16.0) else {
+            return;
+        };
+        let (glyphs, _) = f.layout("ab \u{05E9}\u{05DC}");
+        // a, b, space, then lamed and shin, the Hebrew word reversed.
+        assert_eq!(glyphs.len(), 5);
+        assert_eq!(Some(glyphs[3].0), f.shaped_char_of('\u{05DC}'));
+        assert_eq!(Some(glyphs[4].0), f.shaped_char_of('\u{05E9}'));
+    }
+
+    #[test]
+    fn arabic_letters_join() {
+        let Some(mut f) = dejavu(16.0) else {
+            return;
+        };
+        // Beh alone, and beh three times: initial, medial and final forms,
+        // three different glyphs, none of them the one standing alone.
+        let (alone, _) = f.layout("\u{0628}");
+        let (word, _) = f.layout("\u{0628}\u{0628}\u{0628}");
+        assert_eq!(word.len(), 3);
+        let forms: std::collections::HashSet<char> = word.iter().map(|g| g.0).collect();
+        assert_eq!(forms.len(), 3);
+        assert!(!forms.contains(&alone[0].0));
+    }
+
+    #[test]
+    fn features_shape_latin_too() {
+        let Some(mut f) = dejavu(16.0) else {
+            return;
+        };
+        f.set_features("tnum");
+        let (glyphs, _) = f.layout("10");
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs.iter().all(|(ch, _)| (*ch as u32) >= SHAPED_FIRST));
     }
 
     #[test]
