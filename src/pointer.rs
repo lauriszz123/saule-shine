@@ -30,6 +30,9 @@ struct Feel {
     quick: bool,
     tap_drag: bool,
     coasts: bool,
+    /// How much further a wheel turned fast scrolls, 0 (not at all) to 1
+    /// (see [`wheel`]).
+    scroll_quick: f64,
 }
 
 static FEEL: Mutex<Feel> = Mutex::new(Feel {
@@ -44,7 +47,52 @@ static FEEL: Mutex<Feel> = Mutex::new(Feel {
     quick: true,
     tap_drag: true,
     coasts: true,
+    scroll_quick: 0.0,
 });
+
+/// The wheel's pace, for its acceleration: when it last turned, which way,
+/// and how many notches a second it has been turning.
+struct Turning {
+    at: Option<std::time::Instant>,
+    up: bool,
+    rate: f64,
+}
+
+static TURNING: Mutex<Turning> = Mutex::new(Turning {
+    at: None,
+    up: false,
+    rate: 0.0,
+});
+
+/// How many times further a wheel turned at `rate` notches a second goes
+/// with acceleration `quick` (0 to 1): as it turns below a gentle turn's
+/// pace, one notch a notch, where a line is read; rising to six times as
+/// far at full acceleration for a spin of the wheel, so that a long page
+/// is crossed in one.
+pub(crate) fn scroll_quickened(rate: f64, quick: f64) -> f64 {
+    const FROM: f64 = 8.0;
+    const TO: f64 = 40.0;
+    const MOST: f64 = 6.0;
+    1.0 + quick.clamp(0.0, 1.0) * (MOST - 1.0) * ((rate - FROM) / (TO - FROM)).clamp(0.0, 1.0)
+}
+
+/// The wheel's pace, as `notches` more come at `now`: a pause of a third
+/// of a second, or a turn the other way, starts it again.
+fn turning(notches: f64, now: std::time::Instant) -> f64 {
+    let mut turning = TURNING.lock().unwrap_or_else(|e| e.into_inner());
+    let up = notches > 0.0;
+    let gap = turning.at.map(|at| now.duration_since(at).as_secs_f64());
+    turning.rate = match gap {
+        Some(gap) if gap < 0.33 && up == turning.up => {
+            let now_rate = notches.abs() / gap.max(0.004);
+            0.6 * turning.rate + 0.4 * now_rate
+        }
+        _ => 0.0,
+    };
+    turning.at = Some(now);
+    turning.up = up;
+    turning.rate
+}
 
 fn feel() -> Feel {
     *FEEL.lock().unwrap_or_else(|e| e.into_inner())
@@ -130,8 +178,20 @@ pub(crate) fn buttons(mut buttons: [bool; 3]) -> [bool; 3] {
 /// the other way for natural scrolling (the content follows the fingers).
 pub(crate) fn wheel((x, y): (f64, f64)) -> (f64, f64) {
     let feel = feel();
-    let k = if feel.natural { -feel.scroll } else { feel.scroll };
+    let mut k = if feel.natural { -feel.scroll } else { feel.scroll };
+    if feel.scroll_quick > 0.0 && (x != 0.0 || y != 0.0) {
+        let notches = if y.abs() >= x.abs() { y } else { x };
+        k *= scroll_quickened(turning(notches, std::time::Instant::now()), feel.scroll_quick);
+    }
     (x * k, y * k)
+}
+
+/// `Mouse.setScrollAcceleration(amount)` — how much further the wheel
+/// scrolls turned fast: 0 not at all, every notch as far, to 1, a spin of
+/// the wheel six times as far as its notches. Kept to 0–1.
+#[saule_export(class = "Mouse", name = "setScrollAcceleration")]
+fn mouse_set_scroll_acceleration(amount: f64) {
+    change(|f| f.scroll_quick = amount.clamp(0.0, 1.0));
 }
 
 /// `Mouse.setPointerSpeed(speed)` — how far the pointer goes for a mouse's
@@ -236,6 +296,40 @@ mod tests {
             last = now;
         }
         assert_eq!(quickened(10_000.0), 2.0);
+    }
+
+    #[test]
+    fn a_wheel_turned_gently_goes_as_far_as_its_notches_and_spun_further() {
+        // Off, or turned gently: a notch is a notch.
+        assert_eq!(scroll_quickened(100.0, 0.0), 1.0);
+        assert_eq!(scroll_quickened(5.0, 1.0), 1.0);
+        // Faster is further, evenly, up to six times at full acceleration.
+        let mut last = 1.0;
+        for rate in 8..60 {
+            let now = scroll_quickened(rate as f64, 1.0);
+            assert!(now >= last && now <= 6.0, "{rate}: {now}");
+            last = now;
+        }
+        assert_eq!(scroll_quickened(40.0, 1.0), 6.0);
+        assert_eq!(scroll_quickened(40.0, 0.5), 3.5);
+    }
+
+    #[test]
+    fn the_wheel_s_pace_builds_while_it_turns_and_starts_again_after_a_pause() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now() + Duration::from_secs(10);
+        assert_eq!(turning(1.0, start), 0.0);
+        // A notch every 20 ms: fifty a second, reached a step at a time.
+        let mut rate = 0.0;
+        for i in 1..12 {
+            let now = turning(1.0, start + Duration::from_millis(20 * i));
+            assert!(now > rate && now <= 50.0, "{i}: {now}");
+            rate = now;
+        }
+        assert!(rate > 45.0, "{rate}");
+        // The other way, or after a pause, it starts from nothing.
+        assert_eq!(turning(-1.0, start + Duration::from_millis(260)), 0.0);
+        assert_eq!(turning(-1.0, start + Duration::from_millis(900)), 0.0);
     }
 
     #[test]
