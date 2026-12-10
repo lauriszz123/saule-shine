@@ -840,6 +840,15 @@ fn headless_gpu() -> (
             }
             (None, None)
         }
+        Ok(dev) if !crate::gpu::drawing_forced() && crate::gpu::hangs_without_window(&dev.description) => {
+            if crate::gpu::tracing() {
+                eprintln!(
+                    "shine: {} hangs drawing for a display server; drawing on the CPU",
+                    dev.description
+                );
+            }
+            (None, None)
+        }
         Ok(dev) => {
             if crate::gpu::tracing() {
                 let how = if on_trial { " (on trial)" } else { "" };

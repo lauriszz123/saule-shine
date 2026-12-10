@@ -231,6 +231,16 @@ pub(crate) fn software_renderer(description: &str) -> bool {
         .any(|software| name.contains(software))
 }
 
+/// Whether the OpenGL a device described as `description` gives is Mesa's
+/// D3D12 driver: WSL's way to a Windows machine's GPU. It draws a window
+/// on a Windows desktop, but a program drawing for a display server (with
+/// no window of its own) hangs in it for good, inside a drawing call,
+/// waiting on its driver thread: Task Manager in a nested window manager
+/// never showed its first frame, on an AMD Radeon RX 6700 XT.
+pub(crate) fn hangs_without_window(description: &str) -> bool {
+    description.contains("D3D12")
+}
+
 /// A pixel rectangle `x0..x1` × `y0..y1` of a target, rows counted from the
 /// top as the CPU counts them.
 #[derive(Clone, Copy, Debug)]
