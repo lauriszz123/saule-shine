@@ -140,16 +140,20 @@ impl Image {
     /// Copy the `w × h` rectangle at `x, y` again from the memory the
     /// image was made from (`Graphics.newImageFromMemory`): what its
     /// holder changed there.
-    #[cfg(target_os = "linux")]
     pub fn reload(&self, x: i64, y: i64, w: i64, h: i64) -> Result<(), String> {
-        state::draw(|gfx| gfx.reload_pixels(self.handle, x, y, w, h))?
+        #[cfg(target_os = "linux")]
+        return state::draw(|gfx| gfx.reload_pixels(self.handle, x, y, w, h))?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(format!("image.reload({x}, {y}, {w}, {h}): only on Linux"));
     }
 
     /// Show buffer `index` (from 1) of the ones the image was made from
     /// (`Graphics.newImageFromBuffers`).
-    #[cfg(target_os = "linux")]
     pub fn show_buffer(&self, index: i64) -> Result<(), String> {
-        state::draw(|gfx| gfx.show_buffer(self.handle, index - 1))?
+        #[cfg(target_os = "linux")]
+        return state::draw(|gfx| gfx.show_buffer(self.handle, index - 1))?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(format!("image.showBuffer({index}): only on Linux"));
     }
 }
 
@@ -376,11 +380,18 @@ fn graphics_load_image(path: String) -> Result<Option<Image>, String> {
 /// file descriptor), `0xAARRGGBB` each, rows `stride` bytes apart. A copy,
 /// made again where `image.reload` says. The descriptor stays the
 /// caller's.
-#[cfg(target_os = "linux")]
 #[saule_export(class = "Graphics", name = "newImageFromMemory")]
 fn graphics_new_image_from_memory(fd: i64, width: i64, height: i64, stride: i64) -> Result<Image, String> {
-    let handle = state::draw(|gfx| gfx.new_image_from_memory(fd, width, height, stride))??;
-    Image::from_handle(handle)
+    #[cfg(target_os = "linux")]
+    {
+        let handle = state::draw(|gfx| gfx.new_image_from_memory(fd, width, height, stride))??;
+        Image::from_handle(handle)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, stride);
+        Err(format!("Graphics.newImageFromMemory: a {width}x{height} image from shared memory, only on Linux"))
+    }
 }
 
 /// `Graphics.newImageFromBuffers(width, height, buffers)` — an image shown
@@ -390,24 +401,32 @@ fn graphics_new_image_from_memory(fd: i64, width: i64, height: i64, stride: i64)
 /// says another. `nil` where drawing is not on the GPU or the driver
 /// won't take them; `Graphics.getBufferProblem` says why. The
 /// descriptors stay the caller's.
-#[cfg(target_os = "linux")]
 #[saule_export(class = "Graphics", name = "newImageFromBuffers")]
 fn graphics_new_image_from_buffers(width: i64, height: i64, buffers: Vec<Vec<i64>>) -> Result<Option<Image>, String> {
-    let mut list = Vec::with_capacity(buffers.len());
-    for b in &buffers {
-        let [fd, fourcc, stride, offset, modifier] = b[..] else {
-            return Err("Graphics.newImageFromBuffers: each buffer is {fd, fourcc, stride, offset, modifier}".into());
-        };
-        list.push([fd, fourcc, stride, offset, modifier]);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (width, height, buffers);
+        BUFFER_PROBLEM.with(|p| *p.borrow_mut() = "GPU buffers are shared only on Linux".into());
+        Ok(None)
     }
-    match state::draw(|gfx| gfx.new_image_from_buffers(width, height, &list))? {
-        Ok(handle) => {
-            BUFFER_PROBLEM.with(|p| p.borrow_mut().clear());
-            Image::from_handle(handle).map(Some)
+    #[cfg(target_os = "linux")]
+    {
+        let mut list = Vec::with_capacity(buffers.len());
+        for b in &buffers {
+            let [fd, fourcc, stride, offset, modifier] = b[..] else {
+                return Err("Graphics.newImageFromBuffers: each buffer is {fd, fourcc, stride, offset, modifier}".into());
+            };
+            list.push([fd, fourcc, stride, offset, modifier]);
         }
-        Err(why) => {
-            BUFFER_PROBLEM.with(|p| *p.borrow_mut() = why);
-            Ok(None)
+        match state::draw(|gfx| gfx.new_image_from_buffers(width, height, &list))? {
+            Ok(handle) => {
+                BUFFER_PROBLEM.with(|p| p.borrow_mut().clear());
+                Image::from_handle(handle).map(Some)
+            }
+            Err(why) => {
+                BUFFER_PROBLEM.with(|p| *p.borrow_mut() = why);
+                Ok(None)
+            }
         }
     }
 }
