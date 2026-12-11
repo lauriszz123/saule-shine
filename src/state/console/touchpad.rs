@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 /// The longest a touch lasts and is still a tap,
 const TAP_TIME: Duration = Duration::from_millis(200);
 /// and the furthest it moves, as a share of the pad's size.
-const TAP_TRAVEL: f64 = 0.03;
+const TAP_TRAVEL: f64 = 0.015;
 /// How long after a key a tap is taken for a hand brushing the pad.
 pub(super) const WHILE_TYPING: Duration = Duration::from_millis(400);
 
