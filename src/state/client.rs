@@ -39,6 +39,9 @@ struct Input {
     /// How far in from each edge the content keeps (`Compositor.setInsets`):
     /// top, right, bottom, left.
     insets: (f64, f64, f64, f64),
+    /// Whether the server took the window's top strip (`Window.setTitleBar`)
+    /// and how far its buttons reach in from the leading and trailing ends.
+    title_bar: (bool, f64, f64),
     /// Asked to close while the program holds closing: for the next poll.
     close_asked: bool,
     focused: bool,
@@ -104,6 +107,10 @@ impl Handler for Events<'_> {
                     let keep = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
                     input.insets = (keep(t), keep(r), keep(b), keep(l));
                 }
+            }
+            ("titleBar", [on, leading, trailing]) => {
+                let keep = |v: &Wire| float(v).filter(|v| v.is_finite()).map_or(0.0, |v| v.max(0.0));
+                input.title_bar = (boolean(on), keep(leading), keep(trailing));
             }
             ("key", [Wire::Str(name), down, ..]) => {
                 if let Some(key) = keyboard::parse_key(name) {
@@ -722,6 +729,22 @@ impl Backend for Client {
 
     fn set_fullscreen(&mut self, on: bool) {
         self.tell("setFullscreen", vec![Wire::Bool(on)]);
+    }
+
+    fn set_title_bar(&mut self, height: f64) {
+        self.tell("setTitleBar", vec![Wire::Float(height)]);
+    }
+
+    fn title_bar(&self) -> (bool, f64, f64) {
+        self.input.title_bar
+    }
+
+    fn start_move(&mut self) {
+        self.tell("startMove", vec![]);
+    }
+
+    fn title_action(&mut self) {
+        self.tell("titleAction", vec![]);
     }
 
     // Where a window sits, and whether it is on top, is the server's

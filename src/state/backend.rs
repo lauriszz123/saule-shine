@@ -148,6 +148,28 @@ pub(crate) trait Backend {
     /// of decides. Nothing elsewhere.
     fn set_fullscreen(&mut self, _on: bool) {}
 
+    /// The program draws its window's top strip itself, `height` high (its
+    /// toolbar and title), a display server drawing only the window's
+    /// buttons over it; `0.0` for the server's own title bar. Nothing
+    /// elsewhere.
+    fn set_title_bar(&mut self, _height: f64) {}
+
+    /// Whether the display server took the strip (`set_title_bar`), and how
+    /// far its window buttons reach in from the strip's leading and
+    /// trailing ends. `(false, 0.0, 0.0)` elsewhere.
+    fn title_bar(&self) -> (bool, f64, f64) {
+        (false, 0.0, 0.0)
+    }
+
+    /// Pressed on the strip where nothing of the program's is: the display
+    /// server moves the window with the pointer until it is let go.
+    /// Nothing elsewhere.
+    fn start_move(&mut self) {}
+
+    /// Double-clicked there: the display server does what a double-click
+    /// on a title bar does. Nothing elsewhere.
+    fn title_action(&mut self) {}
+
     fn position(&self) -> (i64, i64);
 
     fn set_position(&mut self, x: i64, y: i64);

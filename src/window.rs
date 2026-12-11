@@ -87,6 +87,44 @@ fn window_set_fullscreen(on: bool) -> Result<(), String> {
     state::with(|e| e.set_fullscreen(on))
 }
 
+/// `Window.setTitleBar(height)` — the program draws its window's top strip
+/// itself, `height` high: its toolbar with the window's title in it, as a
+/// Mac's unified toolbar. A display server that takes it (see
+/// `Window.getTitleBar`) draws no title bar of its own, only the window's
+/// buttons over the strip's leading end. 0 gives the strip back to the
+/// server. Nothing outside a display server.
+#[saule_export(class = "Window", name = "setTitleBar")]
+fn window_set_title_bar(height: f64) -> Result<(), String> {
+    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
+    state::with(|e| e.set_title_bar(height))
+}
+
+/// `Window.getTitleBar()` — whether the display server took the top strip
+/// (`Window.setTitleBar`), and how far in from the strip's leading and
+/// trailing ends its window buttons reach, for the program to keep its
+/// own controls out of: `on, leading, trailing`. False and 0 until the
+/// server says, and outside a display server.
+#[saule_export(class = "Window", name = "getTitleBar")]
+fn window_get_title_bar() -> Result<(bool, f64, f64), String> {
+    state::with(|e| e.title_bar())
+}
+
+/// `Window.startMove()` — pressed on the program's top strip where none of
+/// its controls is: the display server moves the window with the pointer
+/// until the button is let go, as a drag on a title bar does.
+#[saule_export(class = "Window", name = "startMove")]
+fn window_start_move() -> Result<(), String> {
+    state::with(|e| e.start_move())
+}
+
+/// `Window.titleAction()` — double-clicked there: the display server does
+/// what a double-click on a title bar does (zoom, or minimise, as it is
+/// set).
+#[saule_export(class = "Window", name = "titleAction")]
+fn window_title_action() -> Result<(), String> {
+    state::with(|e| e.title_action())
+}
+
 /// `Window.setTopmost(topmost)` — keep the window above the others.
 #[saule_export(class = "Window", name = "setTopmost")]
 fn window_set_topmost(topmost: bool) -> Result<(), String> {

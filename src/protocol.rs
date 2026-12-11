@@ -22,6 +22,8 @@
 //! | `commit(id, x, y, w, h)` | as `commit(id)`, the frame's pixels in that rectangle only having changed: only they are taken in |
 //! | `gpu()` | → `[imports, major, minor, es]`: whether the server takes GPU buffers (`attachShared`), and its OpenGL version |
 //! | `setApp(id, app)` | one-way: what app the window is, for a process that shows other programs' windows (a Wayland bridge) |
+//! | `setTitleBar(id, height)` | one-way: the app draws the window's top strip itself, `height` high (0: the server's title bar) |
+//! | `startMove(id)`, `titleAction(id)` | one-way: the app's strip pressed, or double-clicked, where none of its controls is |
 //! | `getClipboard() -> text`, `setClipboard(text)` | the clipboard the server keeps for all its apps, so that what is copied in one is pasted in another |
 //!
 //! **Server → app**, one-way calls on `events`:
@@ -34,6 +36,7 @@
 //! | `scale(scale)` | the scale the server draws at, for the window to draw at too |
 //! | `pointer(x, y)`, `leave()` | the pointer over the window, in its own coordinates; or gone from it |
 //! | `button(button, down)`, `wheel(dx, dy)` | mouse buttons (1 left, 2 right, 3 middle) and the wheel |
+//! | `titleBar(on, leading, trailing)` | whether the server took the app's top strip, and how far its window buttons reach in from each end |
 //! | `focus(focused)`, `close()` | keyboard focus; the user asked to close the window |
 
 /// The environment variable naming the display service an app should open

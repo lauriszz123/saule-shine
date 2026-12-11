@@ -174,6 +174,22 @@ impl Engine {
         self.backend.set_fullscreen(on);
     }
 
+    pub fn set_title_bar(&mut self, height: f64) {
+        self.backend.set_title_bar(height);
+    }
+
+    pub fn title_bar(&self) -> (bool, f64, f64) {
+        self.backend.title_bar()
+    }
+
+    pub fn start_move(&mut self) {
+        self.backend.start_move();
+    }
+
+    pub fn title_action(&mut self) {
+        self.backend.title_action();
+    }
+
     pub fn position(&self) -> (i64, i64) {
         self.backend.position()
     }

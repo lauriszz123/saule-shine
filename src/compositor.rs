@@ -57,6 +57,9 @@ enum Happened {
     Cursor(i64, String),
     Fullscreen(i64, bool),
     TextInput(i64, bool),
+    TitleBar(i64, f64),
+    Move(i64),
+    TitleAction(i64),
     Closed(i64),
 }
 
@@ -82,6 +85,17 @@ pub enum WindowEventKind {
     /// keyboard), or no longer does: where the machine has no keyboard, an
     /// on-screen one is shown.
     TextInput,
+    /// The app draws the window's top strip itself, `barHeight` high (its
+    /// toolbar with the title in it), or (0) gives it back: a server that
+    /// takes it draws only the window's buttons over the strip and says so
+    /// (`Compositor.setTitleBar`).
+    TitleBar,
+    /// The app's strip was pressed where none of its controls is: the
+    /// window is to move with the pointer until the button is let go.
+    Move,
+    /// The app's strip was double-clicked there: what a double-click on a
+    /// title bar does is to be done.
+    TitleAction,
     /// The window is gone: its app closed it or ended.
     Closed,
 }
@@ -100,6 +114,7 @@ pub struct WindowEvent {
     cursor: String,
     fullscreen: bool,
     text_input: bool,
+    bar_height: f64,
 }
 
 impl WindowEvent {
@@ -114,6 +129,7 @@ impl WindowEvent {
             cursor: String::new(),
             fullscreen: false,
             text_input: false,
+            bar_height: 0.0,
         }
     }
 
@@ -143,6 +159,12 @@ impl WindowEvent {
                 text_input,
                 ..WindowEvent::blank(WindowEventKind::TextInput, id)
             },
+            Happened::TitleBar(id, bar_height) => WindowEvent {
+                bar_height,
+                ..WindowEvent::blank(WindowEventKind::TitleBar, id)
+            },
+            Happened::Move(id) => WindowEvent::blank(WindowEventKind::Move, id),
+            Happened::TitleAction(id) => WindowEvent::blank(WindowEventKind::TitleAction, id),
             Happened::Closed(id) => WindowEvent::blank(WindowEventKind::Closed, id),
         }
     }
@@ -207,6 +229,13 @@ impl WindowEvent {
     #[saule(getter)]
     pub fn fullscreen(&self) -> bool {
         self.fullscreen
+    }
+
+    /// For `TitleBar`: how high the strip the app draws itself is, 0 where
+    /// it gives the strip back.
+    #[saule(getter, name = "barHeight")]
+    pub fn bar_height(&self) -> f64 {
+        self.bar_height
     }
 }
 
@@ -612,6 +641,30 @@ impl Handler for Apps {
                     Ok(Vec::new())
                 })
             }
+            "setTitleBar" => {
+                let [id, height] = args.as_slice() else {
+                    return Err("setTitleBar(id, height)".into());
+                };
+                let id = int(id)?;
+                let height = match height {
+                    Wire::Float(f) if f.is_finite() => f.max(0.0),
+                    Wire::Int(i) => (*i).max(0) as f64,
+                    _ => 0.0,
+                };
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(Happened::TitleBar(id, height));
+                    Ok(Vec::new())
+                })
+            }
+            "startMove" | "titleAction" => {
+                let id = int(args.first().ok_or_else(|| format!("{method}(id)"))?)?;
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(if method == "startMove" { Happened::Move(id) } else { Happened::TitleAction(id) });
+                    Ok(Vec::new())
+                })
+            }
             "setApp" => {
                 let [id, Wire::Str(app)] = args.as_slice() else {
                     return Err("setApp(id, app)".into());
@@ -840,6 +893,18 @@ fn compositor_set_opening_insets(top: i64, right: i64, bottom: i64, left: i64) -
 fn compositor_set_insets(id: i64, top: i64, right: i64, bottom: i64, left: i64) -> Result<(), String> {
     let side = |v: i64| Wire::Int(v.max(0));
     tell(id, "insets", vec![side(top), side(right), side(bottom), side(left)])
+}
+
+/// `Compositor.setTitleBar(id, on, leading, trailing)` — the answer to a
+/// window's `TitleBar`: whether the server takes the strip the app draws
+/// (`on`: it draws no title bar of its own, only the window's buttons over
+/// the strip), and how far in from the strip's leading and trailing ends
+/// those buttons reach, for the app to keep its controls out of
+/// (`Window.getTitleBar`).
+#[saule_export(class = "Compositor", name = "setTitleBar")]
+fn compositor_set_title_bar(id: i64, on: bool, leading: f64, trailing: f64) -> Result<(), String> {
+    let keep = |v: f64| Wire::Float(if v.is_finite() { v.max(0.0) } else { 0.0 });
+    tell(id, "titleBar", vec![Wire::Bool(on), keep(leading), keep(trailing)])
 }
 
 /// `Compositor.sendScale(id, scale)` — the scale the window is to draw
