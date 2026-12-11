@@ -182,6 +182,10 @@ impl Engine {
         self.backend.title_bar()
     }
 
+    pub fn set_glass(&mut self, rects: &[[i64; 4]]) {
+        self.backend.set_glass(rects);
+    }
+
     pub fn start_move(&mut self) {
         self.backend.start_move();
     }

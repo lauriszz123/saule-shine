@@ -210,10 +210,19 @@ impl Renderer {
     /// — another process's window, as it arrives in a display server —
     /// made fully opaque, since a framebuffer's alpha byte means nothing.
     /// The frame must be the image's size.
+    #[cfg(test)]
     pub(crate) fn upload_opaque(&mut self, handle: i64, frame: &[u8]) -> Result<(), String> {
+        self.upload_window_frame(handle, frame, true)
+    }
+
+    /// As [`Renderer::upload_opaque`], or (`opaque` false) keeping the
+    /// frame's alpha: a window with glass (`Window.setGlass`) drawn
+    /// cleared to nothing there, its pixels premultiplied, for what is
+    /// behind it to show through.
+    pub(crate) fn upload_window_frame(&mut self, handle: i64, frame: &[u8], opaque: bool) -> Result<(), String> {
         let idx = self.canvas_index(handle, "Compositor")?;
         let size = self.canvases[idx].value.as_ref().map(|s| s.w * s.h * 4);
-        if size.is_some_and(|n| frame.len() >= n) && self.upload_frame(idx, frame) {
+        if size.is_some_and(|n| frame.len() >= n) && self.upload_frame(idx, frame, opaque) {
             return Ok(());
         }
         let dst = self.pixels_mut(handle, "Compositor")?;
@@ -221,8 +230,14 @@ impl Renderer {
             return Err("Compositor: a frame smaller than its window".into());
         }
         let (pixels, _) = frame.as_chunks::<4>();
-        for (px, src) in dst.buf.iter_mut().zip(pixels) {
-            *px = 0xFF00_0000 | u32::from_le_bytes([src[0], src[1], src[2], 0]);
+        if opaque {
+            for (px, src) in dst.buf.iter_mut().zip(pixels) {
+                *px = 0xFF00_0000 | u32::from_le_bytes([src[0], src[1], src[2], 0]);
+            }
+        } else {
+            for (px, src) in dst.buf.iter_mut().zip(pixels) {
+                *px = u32::from_le_bytes(*src);
+            }
         }
         Ok(())
     }

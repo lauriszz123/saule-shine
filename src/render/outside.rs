@@ -134,7 +134,7 @@ impl Renderer {
         }
         let handle = self.new_blank_image(w, h).map_err(|e| e.replace("Graphics.newBlankImage", func))?;
         let idx = self.canvas_index(handle, func)?;
-        if let Err(e) = self.show_shared_frame(idx, Some((&shared, w as usize, h as usize)), 0, true) {
+        if let Err(e) = self.show_shared_frame(idx, Some((&shared, w as usize, h as usize)), 0, true, true) {
             self.release_canvas(handle)?;
             return Err(format!("{func}: {e}"));
         }
@@ -149,7 +149,7 @@ impl Renderer {
         if index < 0 {
             return Err(format!("{func}: no buffer {index}"));
         }
-        self.show_shared_frame(idx, None, index as usize, true)
+        self.show_shared_frame(idx, None, index as usize, true, true)
             .map_err(|_| format!("{func}: the image was not made from buffers"))
     }
 }

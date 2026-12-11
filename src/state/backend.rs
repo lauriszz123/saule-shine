@@ -161,6 +161,12 @@ pub(crate) trait Backend {
         (false, 0.0, 0.0)
     }
 
+    /// The parts of the window that are glass, `x, y, w, h` in its pixels:
+    /// a display server draws what is behind the window there, blurred,
+    /// and the program's pixels over it as they are, see-through where it
+    /// cleared them. Nothing elsewhere.
+    fn set_glass(&mut self, _rects: &[[i64; 4]]) {}
+
     /// Pressed on the strip where nothing of the program's is: the display
     /// server moves the window with the pointer until it is let go.
     /// Nothing elsewhere.

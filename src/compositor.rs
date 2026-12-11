@@ -60,6 +60,7 @@ enum Happened {
     TitleBar(i64, f64),
     Move(i64),
     TitleAction(i64),
+    Glass(i64),
     Closed(i64),
 }
 
@@ -96,6 +97,10 @@ pub enum WindowEventKind {
     /// The app's strip was double-clicked there: what a double-click on a
     /// title bar does is to be done.
     TitleAction,
+    /// The app named the parts of its window that are glass, or changed
+    /// them (`Compositor.glass`): what is behind the window shows there,
+    /// blurred, through the app's pixels, which keep their alpha.
+    Glass,
     /// The window is gone: its app closed it or ended.
     Closed,
 }
@@ -165,6 +170,7 @@ impl WindowEvent {
             },
             Happened::Move(id) => WindowEvent::blank(WindowEventKind::Move, id),
             Happened::TitleAction(id) => WindowEvent::blank(WindowEventKind::TitleAction, id),
+            Happened::Glass(id) => WindowEvent::blank(WindowEventKind::Glass, id),
             Happened::Closed(id) => WindowEvent::blank(WindowEventKind::Closed, id),
         }
     }
@@ -266,6 +272,9 @@ struct Win {
     shared: Option<(Vec<crate::gpu::dmabuf::DmaBuf>, i64, i64)>,
     /// The size of the buffers last shared: what a shared frame is.
     shared_size: (i64, i64),
+    /// The parts of the window that are glass (`setGlass`): x, y, w, h in
+    /// its pixels. Its frames keep their alpha while there are any.
+    glass: Vec<[i64; 4]>,
 }
 
 struct Server {
@@ -361,9 +370,9 @@ impl Apps {
     /// becomes that size while the buffers stay the ones already taken in.
     #[cfg(target_os = "linux")]
     fn commit_shared(from: ConnId, id: i64, index: usize, size: Option<(i64, i64)>) -> Result<(), String> {
-        let (buffers, (bw, bh), image) = with_server(|s| {
+        let (buffers, (bw, bh), image, opaque) = with_server(|s| {
             let win = Apps::owned(s, from, id)?;
-            Ok((win.shared.take(), win.shared_size, win.image.clone()))
+            Ok((win.shared.take(), win.shared_size, win.image.clone(), win.glass.is_empty()))
         })?;
         if bw <= 0 || bh <= 0 {
             return Err("a shared frame before any shared buffers".into());
@@ -387,7 +396,7 @@ impl Apps {
             let buffers = buffers.as_ref().map(|(b, w, h)| (b.as_slice(), *w as usize, *h as usize));
             // Shine's own buffers, in its order (a Wayland app's come
             // through the bridge the same way, taken as Shine's too).
-            g.show_shared_frame(idx, buffers, index, false)
+            g.show_shared_frame(idx, buffers, index, false, opaque)
         })??;
         with_server(|s| {
             s.happened.push(Happened::Frame(id));
@@ -401,12 +410,15 @@ impl Apps {
     fn commit(from: ConnId, id: i64, part: Option<(i64, i64, i64, i64)>) -> Result<(), String> {
         // Read the frame (the part of it that changed) and what image there
         // is, then let go of the server before calling into the renderer.
-        let (pixels, w, h, image, part) = with_server(|s| {
+        let (pixels, w, h, image, part, opaque) = with_server(|s| {
             let win = Apps::owned(s, from, id)?;
             let frame = win.frame.as_ref().ok_or("a frame committed before any attach")?;
             let (fw, fh) = (frame.w, frame.h);
-            // Only a part of an image there is already, of this size.
+            // Only a part of an image there is already, of this size; and
+            // all of it where the window has glass, whose alpha is kept.
+            let opaque = win.glass.is_empty();
             let part = part
+                .filter(|_| opaque)
                 .filter(|_| matches!(&win.image, Some((_, iw, ih)) if (*iw, *ih) == (fw, fh)))
                 .filter(|&(x, y, w, h)| x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= fw && y + h <= fh)
                 .filter(|&(_, _, w, h)| w * h < fw * fh)
@@ -424,12 +436,12 @@ impl Apps {
                 }
                 None => all.to_vec(),
             };
-            Ok((pixels, fw, fh, win.image.clone(), part))
+            Ok((pixels, fw, fh, win.image.clone(), part, opaque))
         })?;
         let handle = Apps::image_for(id, image, w, h)?;
         match part {
             Some(rect) => state::draw(|g| g.upload_opaque_rect(handle, &pixels, rect))??,
-            None => state::draw(|g| g.upload_opaque(handle, &pixels))??,
+            None => state::draw(|g| g.upload_window_frame(handle, &pixels, opaque))??,
         }
         with_server(|s| {
             s.happened.push(Happened::Frame(id));
@@ -484,6 +496,7 @@ impl Handler for Apps {
                             #[cfg(target_os = "linux")]
                             shared: None,
                             shared_size: (0, 0),
+                            glass: Vec::new(),
                         },
                     );
                     s.happened.push(Happened::Opened(id, title, w, h, resizable));
@@ -654,6 +667,33 @@ impl Handler for Apps {
                 with_server(|s| {
                     Apps::owned(s, from, id)?;
                     s.happened.push(Happened::TitleBar(id, height));
+                    Ok(Vec::new())
+                })
+            }
+            "setGlass" => {
+                let [id, Wire::List(rects)] = args.as_slice() else {
+                    return Err("setGlass(id, rects)".into());
+                };
+                let id = int(id)?;
+                let mut glass = Vec::new();
+                for rect in rects {
+                    let Wire::List(sides) = rect else {
+                        return Err("setGlass: each part is {x, y, w, h}".into());
+                    };
+                    let [x, y, w, h] = sides.as_slice() else {
+                        return Err("setGlass: each part is {x, y, w, h}".into());
+                    };
+                    let (w, h) = (int(w)?, int(h)?);
+                    if w > 0 && h > 0 {
+                        glass.push([int(x)?, int(y)?, w, h]);
+                    }
+                }
+                with_server(|s| {
+                    let win = Apps::owned(s, from, id)?;
+                    if win.glass != glass {
+                        win.glass = glass;
+                        s.happened.push(Happened::Glass(id));
+                    }
                     Ok(Vec::new())
                 })
             }
@@ -905,6 +945,16 @@ fn compositor_set_insets(id: i64, top: i64, right: i64, bottom: i64, left: i64) 
 fn compositor_set_title_bar(id: i64, on: bool, leading: f64, trailing: f64) -> Result<(), String> {
     let keep = |v: f64| Wire::Float(if v.is_finite() { v.max(0.0) } else { 0.0 });
     tell(id, "titleBar", vec![Wire::Bool(on), keep(leading), keep(trailing)])
+}
+
+/// `Compositor.glass(id)` — the parts of the window its app said are glass
+/// (`Window.setGlass`), each `{x, y, w, h}` in the window's pixels: the
+/// server draws what is behind the window there, blurred, before the
+/// window, whose pixels there are see-through as the app drew them. Empty
+/// for a window with none, or no such window.
+#[saule_export(class = "Compositor", name = "glass")]
+fn compositor_glass(id: i64) -> Result<Vec<Vec<i64>>, String> {
+    with_server(|s| Ok(s.windows.get(&id).map(|w| w.glass.iter().map(|r| r.to_vec()).collect()).unwrap_or_default()))
 }
 
 /// `Compositor.sendScale(id, scale)` — the scale the window is to draw

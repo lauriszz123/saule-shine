@@ -109,6 +109,26 @@ fn window_get_title_bar() -> Result<(bool, f64, f64), String> {
     state::with(|e| e.title_bar())
 }
 
+/// `Window.setGlass(rects)` — the parts of the window that are glass, each
+/// `{x, y, w, h}` in the window's pixels (as `Window.getSize`): inside a
+/// display server, what is behind the window is drawn there, blurred, and
+/// the window's pixels over it with their alpha, so that a part cleared to
+/// nothing and tinted (`Graphics.clear(0, 0, 0, 0)`) shows the desktop
+/// through it, as a Mac's sidebar does. Everywhere else the window is
+/// opaque as ever. An empty table for none; nothing outside a display
+/// server.
+#[saule_export(class = "Window", name = "setGlass")]
+fn window_set_glass(rects: Vec<Vec<i64>>) -> Result<(), String> {
+    let rects: Vec<[i64; 4]> = rects
+        .iter()
+        .filter_map(|r| match r.as_slice() {
+            [x, y, w, h] if *w > 0 && *h > 0 => Some([*x, *y, *w, *h]),
+            _ => None,
+        })
+        .collect();
+    state::with(|e| e.set_glass(&rects))
+}
+
 /// `Window.startMove()` — pressed on the program's top strip where none of
 /// its controls is: the display server moves the window with the pointer
 /// until the button is let go, as a drag on a title bar does.

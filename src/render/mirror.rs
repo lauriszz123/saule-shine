@@ -298,6 +298,7 @@ impl Renderer {
         buffers: Option<(&[gpu::dmabuf::DmaBuf], usize, usize)>,
         index: usize,
         foreign: bool,
+        opaque: bool,
     ) -> Result<(), String> {
         let gpu = self.gpu.as_mut().ok_or("not drawing on the GPU")?;
         let mirror = gpu.canvases.entry(idx).or_default();
@@ -319,7 +320,7 @@ impl Renderer {
         };
         *current = index.min(textures.len() - 1);
         mirror.fresh = Fresh::Gpu;
-        mirror.opaque = true;
+        mirror.opaque = opaque;
         Ok(())
     }
 
@@ -376,7 +377,7 @@ impl Renderer {
     /// rather than being written, which saves a pass over every pixel; it is
     /// brought back (alpha made opaque) only if the CPU ever needs it.
     /// `false` when there is no GPU, for the CPU to take the frame.
-    pub(crate) fn upload_frame(&mut self, idx: usize, frame: &[u8]) -> bool {
+    pub(crate) fn upload_frame(&mut self, idx: usize, frame: &[u8], opaque: bool) -> bool {
         // Pixels again: whatever buffers the app shared are behind it now.
         if let Some(mirror) = self.gpu.as_mut().and_then(|g| g.canvases.get_mut(&idx)) {
             mirror.shared = None;
@@ -395,7 +396,7 @@ impl Renderer {
         };
         texture.upload_bytes(frame);
         mirror.fresh = Fresh::Gpu;
-        mirror.opaque = true;
+        mirror.opaque = opaque;
         true
     }
 

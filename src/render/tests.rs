@@ -780,6 +780,20 @@ fn steady_text_allocates_nothing() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_window_with_glass_keeps_its_alpha() {
+    let mut r = renderer(4, 4);
+    let img = r.new_blank_image(2, 1).expect("blank");
+    // Half-covered white, premultiplied, then opaque red.
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0x8080_8080u32.to_le_bytes());
+    frame.extend_from_slice(&0x40FF_0000u32.to_le_bytes());
+    r.upload_window_frame(img, &frame, false).unwrap();
+    assert_eq!(r.get_pixel(img, 0, 0).unwrap(), 0x8080_8080, "glass keeps the alpha");
+    r.upload_window_frame(img, &frame, true).unwrap();
+    assert_eq!(r.get_pixel(img, 1, 0).unwrap(), 0xFFFF_0000, "an opaque window's alpha is full");
+}
+
+#[test]
 fn pixels_are_read_and_written_exactly() {
     let mut r = renderer(4, 4);
     let img = r.new_blank_image(3, 3).expect("blank");

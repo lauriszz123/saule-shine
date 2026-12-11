@@ -23,6 +23,7 @@
 //! | `gpu()` | → `[imports, major, minor, es]`: whether the server takes GPU buffers (`attachShared`), and its OpenGL version |
 //! | `setApp(id, app)` | one-way: what app the window is, for a process that shows other programs' windows (a Wayland bridge) |
 //! | `setTitleBar(id, height)` | one-way: the app draws the window's top strip itself, `height` high (0: the server's title bar) |
+//! | `setGlass(id, rects)` | one-way: the parts of the window that are glass, `{x, y, w, h}` each; its frames keep their alpha while there are any |
 //! | `startMove(id)`, `titleAction(id)` | one-way: the app's strip pressed, or double-clicked, where none of its controls is |
 //! | `getClipboard() -> text`, `setClipboard(text)` | the clipboard the server keeps for all its apps, so that what is copied in one is pasted in another |
 //!

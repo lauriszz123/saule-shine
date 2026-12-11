@@ -739,6 +739,11 @@ impl Backend for Client {
         self.input.title_bar
     }
 
+    fn set_glass(&mut self, rects: &[[i64; 4]]) {
+        let list = rects.iter().map(|r| Wire::List(r.iter().map(|&v| Wire::Int(v)).collect())).collect();
+        self.tell("setGlass", vec![Wire::List(list)]);
+    }
+
     fn start_move(&mut self) {
         self.tell("startMove", vec![]);
     }
