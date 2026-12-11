@@ -382,6 +382,11 @@ pub(crate) enum Cursor {
     ResizeDiagonalDown,
     /// Bottom left to top right.
     ResizeDiagonalUp,
+    /// None at all, while the pointer is over something that hides it: a
+    /// video playing full screen, a page that asks for `cursor: none`.
+    /// Moving the pointer does not bring it back; the next shape asked
+    /// for does.
+    Hidden,
 }
 
 impl Cursor {
@@ -399,6 +404,7 @@ impl Cursor {
             "resizeall" | "move" => Cursor::ResizeAll,
             "resizenwse" | "nwse" => Cursor::ResizeDiagonalDown,
             "resizenesw" | "nesw" => Cursor::ResizeDiagonalUp,
+            "none" | "hidden" => Cursor::Hidden,
             _ => return None,
         })
     }
@@ -417,6 +423,7 @@ impl Cursor {
             Cursor::ResizeAll => "resizeall",
             Cursor::ResizeDiagonalDown => "resizenwse",
             Cursor::ResizeDiagonalUp => "resizenesw",
+            Cursor::Hidden => "none",
         }
     }
 
@@ -424,7 +431,8 @@ impl Cursor {
     pub(crate) fn minifb(self) -> minifb::CursorStyle {
         use minifb::CursorStyle;
         match self {
-            Cursor::Arrow => CursorStyle::Arrow,
+            // Hidden by the window's visibility (see `Desktop::set_cursor`).
+            Cursor::Arrow | Cursor::Hidden => CursorStyle::Arrow,
             Cursor::Ibeam => CursorStyle::Ibeam,
             Cursor::Crosshair => CursorStyle::Crosshair,
             Cursor::PointingHand | Cursor::OpenHand => CursorStyle::OpenHand,
@@ -456,6 +464,7 @@ mod cursor_tests {
             Cursor::ResizeAll,
             Cursor::ResizeDiagonalDown,
             Cursor::ResizeDiagonalUp,
+            Cursor::Hidden,
         ] {
             assert_eq!(Cursor::named(cursor.name()), Some(cursor));
         }

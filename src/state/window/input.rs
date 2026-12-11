@@ -60,6 +60,10 @@ impl Engine {
         self.backend.is_key_down(key)
     }
 
+    pub(crate) fn locks(&self) -> (bool, bool) {
+        self.backend.locks()
+    }
+
     /// The canonical names of every key held right now, in the keyboard
     /// module's table order. Unnameable keys are skipped.
     pub(crate) fn keys_held(&self) -> Vec<&'static str> {

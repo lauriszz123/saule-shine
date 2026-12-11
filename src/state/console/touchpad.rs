@@ -84,8 +84,8 @@ const RESTS_BELOW: f64 = 0.82;
 /// until it has come up past here.
 const LEAVES_ABOVE: f64 = 0.72;
 /// A press with a finger this far across the bottom is the secondary
-/// button's.
-const SECONDARY_FROM: f64 = 0.6;
+/// button's: the right half, as a Mac's and libinput's.
+const SECONDARY_FROM: f64 = 0.5;
 
 /// How long after a touch begins the pointer stays put, in seconds: the
 /// second finger of two is three or four reports behind the first.

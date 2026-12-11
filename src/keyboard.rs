@@ -688,6 +688,19 @@ fn keyboard_is_any_down(keys: STable<SString>) -> Result<bool, String> {
     Ok(false)
 }
 
+/// `Keyboard.isLocked(lock)` — whether `"caps"` (Caps Lock) or `"num"`
+/// (Num Lock) is on. False where the backend does not keep them (a
+/// window on a desktop, an app under a display server).
+#[saule_export(class = "Keyboard", name = "isLocked")]
+fn keyboard_is_locked(lock: String) -> Result<bool, String> {
+    let (caps, num) = state::with(|e| e.locks()).unwrap_or((false, false));
+    match lock.as_str() {
+        "caps" => Ok(caps),
+        "num" => Ok(num),
+        other => Err(format!("Keyboard.isLocked: unknown lock {other:?}, expected \"caps\" or \"num\"")),
+    }
+}
+
 /// `Keyboard.getKeysDown()` — the names of every key currently held.
 #[saule_export(class = "Keyboard", name = "getKeysDown")]
 fn keyboard_get_keys_down() -> Result<STable<SString>, String> {

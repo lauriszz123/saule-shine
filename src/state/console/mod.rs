@@ -173,9 +173,10 @@ impl Console {
         }
     }
 
-    /// The program wants the pointer shown, and no finger has it.
+    /// The program wants the pointer shown, as a shape and not hidden,
+    /// and no finger has it.
     fn shows_cursor(&self) -> bool {
-        self.cursor_visible && !self.touch_hidden
+        self.cursor_visible && self.cursor != Cursor::Hidden && !self.touch_hidden
     }
 
     fn move_hardware_cursor(&mut self) {
@@ -216,7 +217,7 @@ impl Backend for Console {
         let touching = crate::pointer::touching();
         if touching != self.touch_hidden {
             self.touch_hidden = touching;
-            if self.hardware_cursor && self.cursor_visible {
+            if self.hardware_cursor && self.cursor_visible && self.cursor != Cursor::Hidden {
                 if touching {
                     self.display.hide_cursor();
                 } else {
@@ -352,6 +353,10 @@ impl Backend for Console {
 
     fn is_key_down(&self, key: Key) -> bool {
         self.input.held().contains(&key)
+    }
+
+    fn locks(&self) -> (bool, bool) {
+        self.input.locks()
     }
 
     fn mouse_pos(&self) -> Option<(f64, f64)> {

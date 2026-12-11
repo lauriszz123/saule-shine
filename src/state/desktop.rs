@@ -44,6 +44,10 @@ pub(crate) struct Desktop {
     /// Close requests while the program holds closing (`Window.holdClose`),
     /// not yet handed to the loop.
     close_asked: u32,
+    /// Whether the program shows the pointer (`Mouse.setVisible`), and
+    /// whether its shape is the hidden one: shown only when both say so.
+    cursor_visible: bool,
+    cursor_hidden: bool,
 }
 
 impl Desktop {
@@ -133,6 +137,8 @@ impl Desktop {
             buttons: super::input::Buttons::default(),
             close_asked: 0,
             pending_position,
+            cursor_visible: true,
+            cursor_hidden: false,
         };
         desktop.start_gpu();
         Ok(desktop)
@@ -382,10 +388,16 @@ impl Backend for Desktop {
 
     fn set_cursor(&mut self, cursor: Cursor) {
         self.window.set_cursor_style(cursor.minifb());
+        let hidden = cursor == Cursor::Hidden;
+        if hidden != self.cursor_hidden {
+            self.cursor_hidden = hidden;
+            self.window.set_cursor_visibility(self.cursor_visible && !hidden);
+        }
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {
-        self.window.set_cursor_visibility(visible);
+        self.cursor_visible = visible;
+        self.window.set_cursor_visibility(visible && !self.cursor_hidden);
     }
 }
 

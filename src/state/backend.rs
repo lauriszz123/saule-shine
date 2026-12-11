@@ -107,6 +107,12 @@ pub(crate) trait Backend {
 
     fn is_key_down(&self, key: Key) -> bool;
 
+    /// Whether Caps Lock and Num Lock are on, where the backend keeps them
+    /// (the console does; a desktop's window system keeps its own).
+    fn locks(&self) -> (bool, bool) {
+        (false, false)
+    }
+
     /// The pointer position in [`Backend::size`] units, or `None` while it
     /// is outside the window.
     fn mouse_pos(&self) -> Option<(f64, f64)>;

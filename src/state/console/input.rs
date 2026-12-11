@@ -282,7 +282,11 @@ impl Device {
                     x: across.0,
                     y: down.0,
                     resolution: (across.1, down.1),
-                    buttonpad: has(&prop_bits, INPUT_PROP_BUTTONPAD),
+                    // A pad that is its own button: as the kernel says, or
+                    // one with a left button and no right (an I2C pad that
+                    // does not say), as libinput takes it.
+                    buttonpad: has(&prop_bits, INPUT_PROP_BUTTONPAD)
+                        || (has(&key_bits, BTN_LEFT) && !has(&key_bits, BTN_RIGHT)),
                     slots,
                     semi: has(&prop_bits, INPUT_PROP_SEMI_MT),
                 }));
@@ -525,6 +529,11 @@ impl Input {
 
     pub(super) fn held(&self) -> &[Key] {
         &self.held
+    }
+
+    /// Caps Lock and Num Lock, as their lights show them.
+    pub(super) fn locks(&self) -> (bool, bool) {
+        (self.caps, self.num)
     }
 
     /// Whether anything is under way that moves by itself, frame by frame,

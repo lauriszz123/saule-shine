@@ -60,7 +60,8 @@ pub(crate) fn mouse_is_down(button: i64) -> bool {
 /// `"ibeam"`, `"crosshair"`, `"pointer"` (a pointing hand, over a link),
 /// `"hand"` (open, over what can be dragged), `"grab"` (closed, dragging),
 /// `"resizeleftright"`, `"resizeupdown"`, `"resizeall"`, `"resizenwse"`,
-/// `"resizenesw"`.
+/// `"resizenesw"`, or `"none"` (hidden, over a video playing full screen,
+/// until another shape is asked for).
 #[saule_export(class = "Mouse", name = "setCursor")]
 pub(crate) fn mouse_set_cursor(style: String) -> Result<(), String> {
     state::with(|e| e.set_cursor(&style))?
