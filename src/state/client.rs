@@ -40,7 +40,7 @@ struct Input {
     /// top, right, bottom, left.
     insets: (f64, f64, f64, f64),
     /// Whether the server took the window's top strip (`Window.setTitleBar`)
-    /// and how far its buttons reach in from the leading and trailing ends.
+    /// and how far its buttons reach in from the left and right edges.
     title_bar: (bool, f64, f64),
     /// Asked to close while the program holds closing: for the next poll.
     close_asked: bool,
@@ -108,9 +108,9 @@ impl Handler for Events<'_> {
                     input.insets = (keep(t), keep(r), keep(b), keep(l));
                 }
             }
-            ("titleBar", [on, leading, trailing]) => {
+            ("titleBar", [on, left, right]) => {
                 let keep = |v: &Wire| float(v).filter(|v| v.is_finite()).map_or(0.0, |v| v.max(0.0));
-                input.title_bar = (boolean(on), keep(leading), keep(trailing));
+                input.title_bar = (boolean(on), keep(left), keep(right));
             }
             ("key", [Wire::Str(name), down, ..]) => {
                 if let Some(key) = keyboard::parse_key(name) {

@@ -91,7 +91,8 @@ fn window_set_fullscreen(on: bool) -> Result<(), String> {
 /// itself, `height` high: its toolbar with the window's title in it, as a
 /// Mac's unified toolbar. A display server that takes it (see
 /// `Window.getTitleBar`) draws no title bar of its own, only the window's
-/// buttons over the strip's leading end. 0 gives the strip back to the
+/// buttons over one end of the strip (the left, or the right in a
+/// language written right to left). 0 gives the strip back to the
 /// server. Nothing outside a display server.
 #[saule_export(class = "Window", name = "setTitleBar")]
 fn window_set_title_bar(height: f64) -> Result<(), String> {
@@ -100,9 +101,9 @@ fn window_set_title_bar(height: f64) -> Result<(), String> {
 }
 
 /// `Window.getTitleBar()` — whether the display server took the top strip
-/// (`Window.setTitleBar`), and how far in from the strip's leading and
-/// trailing ends its window buttons reach, for the program to keep its
-/// own controls out of: `on, leading, trailing`. False and 0 until the
+/// (`Window.setTitleBar`), and how far in from the window's left and right
+/// edges its window buttons reach, for the program to keep its own
+/// controls out of: `on, left, right`. False and 0 until the
 /// server says, and outside a display server.
 #[saule_export(class = "Window", name = "getTitleBar")]
 fn window_get_title_bar() -> Result<(bool, f64, f64), String> {

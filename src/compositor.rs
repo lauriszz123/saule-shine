@@ -935,16 +935,16 @@ fn compositor_set_insets(id: i64, top: i64, right: i64, bottom: i64, left: i64) 
     tell(id, "insets", vec![side(top), side(right), side(bottom), side(left)])
 }
 
-/// `Compositor.setTitleBar(id, on, leading, trailing)` — the answer to a
+/// `Compositor.setTitleBar(id, on, left, right)` — the answer to a
 /// window's `TitleBar`: whether the server takes the strip the app draws
 /// (`on`: it draws no title bar of its own, only the window's buttons over
-/// the strip), and how far in from the strip's leading and trailing ends
+/// the strip), and how far in from the window's left and right edges
 /// those buttons reach, for the app to keep its controls out of
 /// (`Window.getTitleBar`).
 #[saule_export(class = "Compositor", name = "setTitleBar")]
-fn compositor_set_title_bar(id: i64, on: bool, leading: f64, trailing: f64) -> Result<(), String> {
+fn compositor_set_title_bar(id: i64, on: bool, left: f64, right: f64) -> Result<(), String> {
     let keep = |v: f64| Wire::Float(if v.is_finite() { v.max(0.0) } else { 0.0 });
-    tell(id, "titleBar", vec![Wire::Bool(on), keep(leading), keep(trailing)])
+    tell(id, "titleBar", vec![Wire::Bool(on), keep(left), keep(right)])
 }
 
 /// `Compositor.glass(id)` — the parts of the window its app said are glass

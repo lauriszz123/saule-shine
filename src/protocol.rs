@@ -37,7 +37,7 @@
 //! | `scale(scale)` | the scale the server draws at, for the window to draw at too |
 //! | `pointer(x, y)`, `leave()` | the pointer over the window, in its own coordinates; or gone from it |
 //! | `button(button, down)`, `wheel(dx, dy)` | mouse buttons (1 left, 2 right, 3 middle) and the wheel |
-//! | `titleBar(on, leading, trailing)` | whether the server took the app's top strip, and how far its window buttons reach in from each end |
+//! | `titleBar(on, left, right)` | whether the server took the app's top strip, and how far its window buttons reach in from the window's left and right edges |
 //! | `focus(focused)`, `close()` | keyboard focus; the user asked to close the window |
 
 /// The environment variable naming the display service an app should open

@@ -155,8 +155,8 @@ pub(crate) trait Backend {
     fn set_title_bar(&mut self, _height: f64) {}
 
     /// Whether the display server took the strip (`set_title_bar`), and how
-    /// far its window buttons reach in from the strip's leading and
-    /// trailing ends. `(false, 0.0, 0.0)` elsewhere.
+    /// far its window buttons reach in from the window's left and right
+    /// edges. `(false, 0.0, 0.0)` elsewhere.
     fn title_bar(&self) -> (bool, f64, f64) {
         (false, 0.0, 0.0)
     }
