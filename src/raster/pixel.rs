@@ -107,6 +107,10 @@ impl Surface {
                 sb * cov + db * (1.0 - sa),
                 sa + da * (1.0 - sa),
             ),
+            // What is there, taken away as much as the paint is opaque: a
+            // fill whose alpha runs 1 to 0 fades what was drawn out to
+            // nothing (the colour itself plays no part).
+            BlendMode::Erase => (dr * (1.0 - sa), dg * (1.0 - sa), db * (1.0 - sa), da * (1.0 - sa)),
             // No blending at all: coverage just feathers the overwrite.
             BlendMode::Replace => (
                 dr + (sr - dr) * cov,
@@ -311,6 +315,9 @@ pub enum BlendMode {
     /// alpha fading the whole image. Images only; shapes and text drawn in
     /// it blend as with `Alpha`.
     Premultiplied,
+    /// What is drawn takes away what is under it, as much as it is
+    /// opaque (destination-out): `d·(1 − sa)`, colour and alpha alike.
+    Erase,
 }
 
 impl BlendMode {
@@ -323,10 +330,11 @@ impl BlendMode {
             "screen" => Ok(BlendMode::Screen),
             "replace" | "none" => Ok(BlendMode::Replace),
             "premultiplied" => Ok(BlendMode::Premultiplied),
+            "erase" => Ok(BlendMode::Erase),
             other => Err(format!(
                 "unknown blend mode `{other}` (expected \"alpha\", \"add\", \
-                 \"subtract\", \"multiply\", \"screen\", \"replace\" or \
-                 \"premultiplied\")"
+                 \"subtract\", \"multiply\", \"screen\", \"replace\", \
+                 \"premultiplied\" or \"erase\")"
             )),
         }
     }
@@ -340,6 +348,7 @@ impl BlendMode {
             BlendMode::Screen => "screen",
             BlendMode::Replace => "replace",
             BlendMode::Premultiplied => "premultiplied",
+            BlendMode::Erase => "erase",
         }
     }
 }

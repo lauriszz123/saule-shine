@@ -156,7 +156,12 @@ pub(super) fn named(code: u16) -> Option<&'static str> {
 /// Lock only affects letters, the way every desktop does it. The keypad types
 /// digits as if Num Lock were on — Saule Linux has no Num Lock light to say
 /// otherwise.
-pub(super) fn text(code: u16, shift: bool, caps: bool) -> Option<char> {
+pub(super) fn text(code: u16, shift: bool, caps: bool, num: bool) -> Option<char> {
+    // The keypad's digits and point type only with Num Lock on; off, the
+    // keys are their arrows, Home, End and the rest, which type nothing.
+    if !num && matches!(code, 71..=73 | 75..=77 | 79..=83) {
+        return None;
+    }
     let (plain, shifted) = match code {
         2 => ('1', '!'),
         3 => ('2', '@'),
@@ -222,32 +227,42 @@ mod tests {
 
     #[test]
     fn letters_follow_shift_and_caps_lock() {
-        assert_eq!(text(30, false, false), Some('a'));
-        assert_eq!(text(30, true, false), Some('A'));
-        assert_eq!(text(30, false, true), Some('A'));
-        assert_eq!(text(30, true, true), Some('a'));
-        assert_eq!(text(50, false, false), Some('m'));
-        assert_eq!(text(16, false, false), Some('q'));
+        assert_eq!(text(30, false, false, true), Some('a'));
+        assert_eq!(text(30, true, false, true), Some('A'));
+        assert_eq!(text(30, false, true, true), Some('A'));
+        assert_eq!(text(30, true, true, true), Some('a'));
+        assert_eq!(text(50, false, false, true), Some('m'));
+        assert_eq!(text(16, false, false, true), Some('q'));
     }
 
     #[test]
     fn caps_lock_leaves_digits_and_symbols_alone() {
-        assert_eq!(text(2, false, true), Some('1'));
-        assert_eq!(text(2, true, false), Some('!'));
-        assert_eq!(text(53, true, true), Some('?'));
+        assert_eq!(text(2, false, true, true), Some('1'));
+        assert_eq!(text(2, true, false, true), Some('!'));
+        assert_eq!(text(53, true, true, true), Some('?'));
+    }
+
+    #[test]
+    fn the_keypad_types_digits_only_with_num_lock_on() {
+        assert_eq!(text(79, false, false, true), Some('1'));
+        assert_eq!(text(83, false, false, true), Some('.'));
+        assert_eq!(text(79, false, false, false), None);
+        assert_eq!(text(83, false, false, false), None);
+        // Its operators are the same either way.
+        assert_eq!(text(78, false, false, false), Some('+'));
     }
 
     #[test]
     fn keys_that_type_nothing_have_no_text() {
         for code in [1, 14, 15, 28, 29, 42, 103, 125] {
-            assert_eq!(text(code, false, false), None, "code {code}");
+            assert_eq!(text(code, false, false, true), None, "code {code}");
         }
     }
 
     #[test]
     fn every_letter_key_maps_to_its_letter() {
         for (code, ch) in [(16, 'q'), (25, 'p'), (30, 'a'), (38, 'l'), (44, 'z'), (50, 'm')] {
-            assert_eq!(text(code, false, false), Some(ch));
+            assert_eq!(text(code, false, false, true), Some(ch));
             let name = crate::keyboard::key_name(key(code).unwrap()).unwrap();
             assert_eq!(name, ch.to_string());
         }

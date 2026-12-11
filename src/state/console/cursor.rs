@@ -178,11 +178,77 @@ const RESIZE_ALL: Shape = Shape {
     hotspot: (10, 9),
 };
 
-/// The image for a cursor style. The hands, which have no image of their
-/// own yet, use the arrow.
+const POINTING_HAND: Shape = Shape {
+    rows: &[
+        "     ##",
+        "    #..#",
+        "    #..#",
+        "    #..#",
+        "    #..###",
+        "    #..#..###",
+        "    #..#..#..##",
+        "    #..#..#..#.#",
+        "### #........#.#",
+        "#..##..........#",
+        "#...#..........#",
+        " #.............#",
+        "  #............#",
+        "  #...........#",
+        "   #..........#",
+        "   #.........#",
+        "    #........#",
+        "    #........#",
+        "    ##########",
+    ],
+    hotspot: (5, 0),
+};
+
+const OPEN_HAND: Shape = Shape {
+    rows: &[
+        "      ##",
+        "   ## #..## ",
+        "  #..##..#..#",
+        "  #..##..#..# ##",
+        "   #..#..#..##..#",
+        "   #..#..#..#...#",
+        " ## #.......#..#",
+        "#..##..........#",
+        "#...#..........#",
+        " #.............#",
+        "  #............#",
+        "  #...........#",
+        "   #..........#",
+        "    #........#",
+        "    #........#",
+        "    ##########",
+    ],
+    hotspot: (8, 8),
+};
+
+const CLOSED_HAND: Shape = Shape {
+    rows: &[
+        "   ## ## ##",
+        "  #..#..#..##",
+        " ##..#..#..#.#",
+        "#.#..........#",
+        "#............#",
+        " #...........#",
+        "  #..........#",
+        "  #.........#",
+        "   #........#",
+        "   #........#",
+        "   ##########",
+    ],
+    hotspot: (7, 5),
+};
+
+/// The image for a cursor style.
 pub(super) fn shape(style: Cursor) -> &'static Shape {
     match style {
         Cursor::Ibeam => &IBEAM,
+        Cursor::PointingHand => &POINTING_HAND,
+        Cursor::OpenHand => &OPEN_HAND,
+        Cursor::ClosedHand => &CLOSED_HAND,
         Cursor::Crosshair => &CROSSHAIR,
         Cursor::ResizeLeftRight => &RESIZE_LEFT_RIGHT,
         Cursor::ResizeUpDown => &RESIZE_UP_DOWN,

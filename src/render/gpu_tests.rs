@@ -222,7 +222,7 @@ const SCENES: &[(&str, Scene)] = &[
         r.set_canvas(Some(canvas))?;
         r.clear(Some((0.8, 0.2, 0.6, 0.4)));
         r.set_canvas(None)?;
-        for (i, mode) in ["alpha", "add", "subtract", "multiply", "screen", "replace"]
+        for (i, mode) in ["alpha", "add", "subtract", "multiply", "screen", "replace", "erase"]
             .iter()
             .enumerate()
         {

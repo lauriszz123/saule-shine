@@ -134,7 +134,7 @@ pub(super) unsafe fn link_variant(
 pub(crate) fn shader_mode(blend: crate::raster::BlendMode) -> u8 {
     use crate::raster::BlendMode;
     match blend {
-        BlendMode::Alpha | BlendMode::Add | BlendMode::Subtract => 0,
+        BlendMode::Alpha | BlendMode::Add | BlendMode::Subtract | BlendMode::Erase => 0,
         BlendMode::Multiply => 3,
         BlendMode::Screen => 4,
         BlendMode::Replace => 5,

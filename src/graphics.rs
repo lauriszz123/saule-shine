@@ -345,8 +345,10 @@ fn graphics_get_line_join() -> Result<String, String> {
 }
 
 /// `Graphics.setBlendMode(mode)` — `"alpha"` (default), `"add"`, `"subtract"`,
-/// `"multiply"`, `"screen"`, or `"replace"`. Shadows and glows are `"alpha"`
-/// and `"add"` respectively.
+/// `"multiply"`, `"screen"`, `"replace"`, or `"erase"`. Shadows and glows are
+/// `"alpha"` and `"add"` respectively. `"erase"` takes away what is under a
+/// fill as much as the fill is opaque, leaving it see-through: a gradient
+/// running from opaque to clear fades what was drawn out at an edge.
 #[saule_export(class = "Graphics", name = "setBlendMode")]
 fn graphics_set_blend_mode(mode: String) -> Result<(), String> {
     state::draw(|gfx| gfx.set_blend_mode(&mode))??;

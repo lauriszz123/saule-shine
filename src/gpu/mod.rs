@@ -345,6 +345,15 @@ fn blend_state(gl: &glow::Context, blend: BlendMode) {
                 glow::ONE,
                 glow::ONE_MINUS_SRC_ALPHA,
             ),
+            // Destination-out: what is there, kept as much as the paint is
+            // see-through.
+            BlendMode::Erase => (
+                glow::FUNC_ADD,
+                glow::ZERO,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ZERO,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
             BlendMode::Replace => unreachable!("handled above"),
         };
         gl.blend_equation_separate(rgb_eq, glow::FUNC_ADD);

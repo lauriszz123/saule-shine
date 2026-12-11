@@ -493,10 +493,28 @@ fn the_rectangle_shortcut_declines_anything_that_is_not_one() {
 
 #[test]
 fn blend_mode_names_round_trip() {
-    for name in ["alpha", "add", "subtract", "multiply", "screen", "replace"] {
+    for name in ["alpha", "add", "subtract", "multiply", "screen", "replace", "premultiplied", "erase"] {
         assert_eq!(BlendMode::parse(name).unwrap().name(), name);
     }
     assert!(BlendMode::parse("glow").is_err());
+}
+
+#[test]
+fn erase_takes_away_as_much_as_the_paint_is_opaque() {
+    let mut s = Surface::new(4, 1);
+    // Premultiplied white at full and half alpha.
+    s.buf[0] = 0xFFFF_FFFF;
+    s.buf[1] = 0x8080_8080;
+    s.blend(0, [0.3, 0.6, 0.9, 1.0], 1.0, BlendMode::Erase);
+    s.blend(1, [1.0, 1.0, 1.0, 0.5], 1.0, BlendMode::Erase);
+    assert_eq!(s.buf[0], 0, "an opaque erase leaves nothing");
+    let left = s.buf[1];
+    let alpha = left >> 24;
+    assert!((63..=65).contains(&alpha), "half of half is left, got {left:08x}");
+    assert_eq!(alpha, left & 0xFF, "colour goes with the alpha");
+    // Where nothing is drawn, nothing is taken.
+    s.blend(2, [1.0, 1.0, 1.0, 0.0], 1.0, BlendMode::Erase);
+    assert_eq!(s.buf[2], 0);
 }
 
 /// An opaque white image drawn with rounded corners onto black.

@@ -88,6 +88,10 @@ const KEY_LEFTSHIFT: u16 = 42;
 const KEY_RIGHTSHIFT: u16 = 54;
 const KEY_LEFTALT: u16 = 56;
 const KEY_CAPSLOCK: u16 = 58;
+const KEY_NUMLOCK: u16 = 69;
+const EV_LED: u16 = 0x11;
+const LED_NUML: u16 = 0;
+const LED_CAPSL: u16 = 1;
 const KEY_RIGHTCTRL: u16 = 97;
 const KEY_RIGHTALT: u16 = 100;
 const KEY_DELETE: u16 = 111;
@@ -201,13 +205,27 @@ fn whole_position(at: &mut (i32, i32), said: (Option<i32>, Option<i32>)) -> (i32
     *at
 }
 
+/// One `struct input_event` as bytes: no time (the kernel sets it), the
+/// type, the code and the value.
+fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; EVENT_SIZE] {
+    let mut bytes = [0u8; EVENT_SIZE];
+    bytes[16..18].copy_from_slice(&kind.to_ne_bytes());
+    bytes[18..20].copy_from_slice(&code.to_ne_bytes());
+    bytes[20..24].copy_from_slice(&value.to_ne_bytes());
+    bytes
+}
+
 impl Device {
     fn open(path: PathBuf) -> Option<Device> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&path)
-            .ok()?;
+        // Written to as well, where it may be: a keyboard's lights (`leds`).
+        let open = |write: bool| {
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&path)
+        };
+        let file = open(true).or_else(|_| open(false)).ok()?;
         let fd = file.as_raw_fd();
 
         let mut abs_bits = [0u8; 8];
@@ -379,6 +397,9 @@ pub(super) struct Input {
     ctrl: [bool; 2],
     alt: [bool; 2],
     caps: bool,
+    /// Num Lock: on from the start, the keypad typing digits (as the
+    /// layout has it, `layout::xkb`).
+    num: bool,
     /// A tap on a touchpad: the button it is holding down, and until when.
     tap: Option<(usize, Instant)>,
     /// A touch straight after a tap, dragging: whether the primary button
@@ -420,6 +441,7 @@ impl Input {
             ctrl: [false; 2],
             alt: [false; 2],
             caps: false,
+            num: true,
             tap: None,
             drag: None,
             typed: None,
@@ -451,8 +473,10 @@ impl Input {
                 self.happened += 1;
             }
         }
-        // A keyboard plugged in repeats as the others do.
+        // A keyboard plugged in repeats as the others do, and has its
+        // lights as the others' are.
         self.repeat_given = 0;
+        self.leds();
         self.tell();
     }
 
@@ -476,6 +500,21 @@ impl Input {
             // SAFETY: the request reads two `unsigned int`s, which `timing`
             // is, from a descriptor this process has open.
             unsafe { libc::ioctl(device.file.as_raw_fd(), EVIOCSREP, timing.as_ptr()) };
+        }
+    }
+
+    /// Light each keyboard's Caps Lock and Num Lock as they are. A device
+    /// without them, or opened only to be read, ignores it.
+    fn leds(&self) {
+        let mut events = Vec::with_capacity(3 * EVENT_SIZE);
+        for (code, on) in [(LED_CAPSL, self.caps), (LED_NUML, self.num)] {
+            events.extend_from_slice(&event_bytes(EV_LED, code, i32::from(on)));
+        }
+        events.extend_from_slice(&event_bytes(EV_SYN, 0, 0));
+        for device in &self.devices {
+            // SAFETY: writes the bytes of `events`, which is that long, to a
+            // descriptor this process has open.
+            unsafe { libc::write(device.file.as_raw_fd(), events.as_ptr().cast(), events.len()) };
         }
     }
 
@@ -957,7 +996,14 @@ impl Input {
             KEY_RIGHTCTRL => self.ctrl[1] = value != 0,
             KEY_LEFTALT => self.alt[0] = value != 0,
             KEY_RIGHTALT => self.alt[1] = value != 0 && !third_level,
-            KEY_CAPSLOCK if value == 1 => self.caps = !self.caps,
+            KEY_CAPSLOCK if value == 1 => {
+                self.caps = !self.caps;
+                self.leds();
+            }
+            KEY_NUMLOCK if value == 1 => {
+                self.num = !self.num;
+                self.leds();
+            }
             _ => {}
         }
         let ctrl = self.ctrl.iter().any(|&d| d);
@@ -1018,7 +1064,7 @@ impl Input {
         match typed {
             Typed::BuiltIn => {
                 let shift = self.shift.iter().any(|&d| d);
-                if let Some(ch) = keymap::text(code, shift, self.caps) {
+                if let Some(ch) = keymap::text(code, shift, self.caps, self.num) {
                     collector.add_char(ch as u32);
                 }
             }
