@@ -41,6 +41,7 @@ functions annotated with `#[saule_export]`, and the package is declared with
 | `Devices`  | `list`: the input devices of the machine — see below      |
 | `Timer`    | `getTime`, `getDelta`, `getFPS`, `sleep`                   |
 | `Clipboard`| `get`, `set`, `hasText`                                   |
+| `Headless` | made-up input and time for a window with no screen — see below |
 
 Windowing uses `minifb` (X11-only on Linux, to stay compatible with WSLg).
 Everything is drawn by a software rasterizer in `raster.rs` — there is no GPU
@@ -595,6 +596,43 @@ own line rather than split, matching Love2D.
 **Justification.** `printf(..., "justify")` distributes the slack across the
 gaps between words. The last line of a paragraph is left alone, since
 stretching it would spread a short final line edge to edge.
+
+## Tests: a window with no screen
+
+Under `saule test` (which sets `SAULE_TEST`), or with `SHINE_HEADLESS=1`,
+`Window.create` opens a window that exists only in memory. `SHINE_HEADLESS=0`
+opens a real one under `saule test` too. A headless window draws on the
+CPU at exactly the size asked for, at scale 1 (`SHINE_HEADLESS_SCALE` sets
+another), so the same program draws the same pixels on every machine, a CI
+runner included. Its clipboard is its own.
+
+Nothing outside the program moves such a window, so the test does:
+
+| Call | Does |
+|---|---|
+| `Headless.isOn()` | Whether the window is a headless one |
+| `Headless.moveMouse(x, y)` | The pointer is at (`x`, `y`), in the window's pixels |
+| `Headless.pressMouse(button?)` | The button (1 left, 2 right, 3 middle; 1 if not given) goes down |
+| `Headless.releaseMouse(button?)` | The button comes up |
+| `Headless.scroll(dx, dy)` | The wheel turns |
+| `Headless.advance(seconds)` | The clock `Timer.getTime` and `Timer.getDelta` read moves on |
+| `Keyboard.pressKey(name)`, `Keyboard.typeText(text)` | Keys and typed text, as on any window |
+
+The next `Window.pollEvents` reports them as it would a real mouse and
+keyboard: moves, presses, releases, double-clicks, the wheel, typed text.
+The `Headless` calls other than `isOn` fail on a real window.
+
+Time stands still until the test moves it: `Timer.getTime()` is 0 when the
+window opens, presenting a frame does not wait for the next one,
+`Window.waitEvents` returns at once, and `Timer.sleep` moves the clock on
+rather than waiting. An animation is exactly as far along as the test says.
+
+`Graphics.captureScreenshot(path)` writes what was drawn, and
+`Graphics.compareImages(expected, actual, diff?, tolerance?)` says in how
+many pixels two PNGs differ by more than `tolerance` (0 to 255, in any
+channel; 0 if not given). With `diff`, where they differ is written there
+as a picture: the expected one faded to grey, each differing pixel red.
+Pictures of different sizes differ wherever one has no pixel.
 
 ## Building & installing
 

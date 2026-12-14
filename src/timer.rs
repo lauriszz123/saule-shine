@@ -33,7 +33,7 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 /// Reset the clock to "now". Called from `Window.create` so `getTime` starts
 /// at zero for each window session.
 pub(crate) fn reset_clock() {
-    let now = Instant::now();
+    let now = crate::headless::now();
     *CLOCK.lock().unwrap() = Some(Clock {
         start: now,
         last_frame: now,
@@ -45,7 +45,7 @@ pub(crate) fn reset_clock() {
 fn with_clock<R>(f: impl FnOnce(&mut Clock) -> R) -> R {
     let mut guard = CLOCK.lock().unwrap();
     let clock = guard.get_or_insert_with(|| {
-        let now = Instant::now();
+        let now = crate::headless::now();
         Clock {
             start: now,
             last_frame: now,
@@ -63,7 +63,7 @@ fn with_clock<R>(f: impl FnOnce(&mut Clock) -> R) -> R {
 /// otherwise report a rate that has nothing to do with what the display saw.
 pub(crate) fn mark_frame() {
     with_clock(|c| {
-        let now = Instant::now();
+        let now = crate::headless::now();
         if let Some(previous) = c.last_present {
             if c.intervals.len() == FPS_WINDOW {
                 c.intervals.remove(0);
@@ -77,7 +77,7 @@ pub(crate) fn mark_frame() {
 /// `Timer.getTime()` — seconds since the clock was last reset.
 #[saule_export(class = "Timer", name = "getTime")]
 fn timer_get_time() -> f64 {
-    with_clock(|c| c.start.elapsed().as_secs_f64())
+    with_clock(|c| crate::headless::now().duration_since(c.start).as_secs_f64())
 }
 
 /// `Timer.getDelta()` — seconds since the previous frame, and marks "now" as
@@ -85,7 +85,7 @@ fn timer_get_time() -> f64 {
 #[saule_export(class = "Timer", name = "getDelta")]
 fn timer_get_delta() -> f64 {
     with_clock(|c| {
-        let now = Instant::now();
+        let now = crate::headless::now();
         let dt = now.duration_since(c.last_frame).as_secs_f64();
         c.last_frame = now;
         dt
@@ -142,6 +142,11 @@ fn timer_sleep(seconds: f64) -> Result<(), String> {
     // something a person would still interrupt rather than force-quit.
     if seconds > 10.0 {
         return Err("Timer.sleep: the duration may not exceed 10 seconds".into());
+    }
+    // A test's window moves its clock on instead (see `crate::headless`).
+    if crate::headless::on() {
+        crate::headless::pass(seconds);
+        return Ok(());
     }
     std::thread::sleep(Duration::from_secs_f64(seconds));
     Ok(())

@@ -174,7 +174,7 @@ impl Engine {
                 // Deriving it here rather than in every app is the point: the
                 // timing threshold should be one number, not one per widget.
                 let slot = (button - 1) as usize;
-                let now = Instant::now();
+                let now = crate::headless::now();
                 let double = self.last_click[slot].is_some_and(|(at, px, py)| {
                     now.duration_since(at).as_secs_f64() <= crate::mouse::double_click_time()
                         && (x - px).abs() <= DOUBLE_CLICK_SLOP

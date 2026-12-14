@@ -51,6 +51,7 @@ mod font;
 mod geom;
 mod gpu;
 mod graphics;
+mod headless;
 mod image;
 mod devices;
 mod keyboard;

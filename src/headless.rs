@@ -1,0 +1,366 @@
+//! A window with no screen, for tests (#4).
+//!
+//! With `SHINE_HEADLESS=1`, or under `saule test` (which sets `SAULE_TEST`)
+//! unless `SHINE_HEADLESS=0`, `Window.create` opens a window that exists
+//! only in memory: it draws on the CPU, at exactly the size asked for and at
+//! scale 1 (or `SHINE_HEADLESS_SCALE`), and shows nothing. So a test draws
+//! the same pixels on every machine, a CI runner and a WSL box included.
+//!
+//! Nothing outside the program moves such a window, so a test moves it:
+//!
+//! - **Input.** `Headless.moveMouse`, `pressMouse`, `releaseMouse` and
+//!   `scroll` set the pointer, and `Keyboard.pressKey` and
+//!   `Keyboard.typeText` the keys. The next `Window.pollEvents` reports them
+//!   as it would a real mouse and keyboard: presses, releases, moves,
+//!   double-clicks, typed text.
+//! - **Time.** `Timer.getTime` and `Timer.getDelta` read a clock that stands
+//!   still until `Headless.advance(seconds)` moves it, so an animation is
+//!   exactly as far along as the test says. Nothing waits: presenting does
+//!   not pace the frame, `Window.waitEvents` returns at once, and
+//!   `Timer.sleep` moves the clock on.
+//! - **Pictures.** `Graphics.captureScreenshot` writes what was drawn, and
+//!   `Graphics.compareImages` says how many pixels two pictures differ in.
+
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+use minifb::Key;
+use saule_sdk::saule_export;
+
+use crate::pointer::Cursor;
+use crate::raster::Surface;
+use crate::state::Backend;
+
+/// Whether `Window.create` should open a headless window.
+pub(crate) fn wanted() -> bool {
+    match std::env::var("SHINE_HEADLESS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::env::var_os("SAULE_TEST").is_some(),
+    }
+}
+
+/// The pointer and buttons a test set, read by the window as it reads a real
+/// mouse.
+#[derive(Default)]
+struct Pointer {
+    at: Option<(f64, f64)>,
+    buttons: [bool; 3],
+    /// Scrolled since the last pump, and what that pump took.
+    wheel_pending: (f64, f64),
+    wheel: (f64, f64),
+}
+
+thread_local! {
+    static ON: Cell<bool> = const { Cell::new(false) };
+    static POINTER: RefCell<Pointer> = RefCell::new(Pointer::default());
+    /// When the virtual clock started, and how far it has been moved.
+    static CLOCK: Cell<(Option<Instant>, f64)> = const { Cell::new((None, 0.0)) };
+    static CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Whether a headless window is open.
+pub(crate) fn on() -> bool {
+    ON.with(Cell::get)
+}
+
+/// Now, on the virtual clock while a headless window is open.
+pub(crate) fn now() -> Instant {
+    if !on() {
+        return Instant::now();
+    }
+    CLOCK.with(|c| {
+        let (start, moved) = c.get();
+        let start = start.unwrap_or_else(Instant::now);
+        c.set((Some(start), moved));
+        start + Duration::from_secs_f64(moved)
+    })
+}
+
+pub(crate) struct Headless {
+    size: (usize, usize),
+    scale: f64,
+    title: String,
+    position: (i64, i64),
+}
+
+impl Headless {
+    pub(crate) fn open(title: &str, width: usize, height: usize) -> Headless {
+        let scale = std::env::var("SHINE_HEADLESS_SCALE")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        ON.with(|o| o.set(true));
+        CLOCK.with(|c| c.set((Some(Instant::now()), 0.0)));
+        POINTER.with(|p| *p.borrow_mut() = Pointer::default());
+        Headless {
+            size: (width, height),
+            scale,
+            title: title.to_string(),
+            position: (0, 0),
+        }
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        ON.with(|o| o.set(false));
+    }
+}
+
+impl Backend for Headless {
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn size(&self) -> (usize, usize) {
+        self.size
+    }
+    fn scale(&self) -> f64 {
+        self.scale
+    }
+    fn backing_scale(&self) -> f64 {
+        self.scale
+    }
+    fn pump(&mut self) {
+        POINTER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.wheel = std::mem::take(&mut p.wheel_pending);
+        });
+    }
+    fn present(&mut self, _buf: &[u32], _w: usize, _h: usize) -> Result<(), String> {
+        self.pump();
+        Ok(())
+    }
+    /// Nothing to wait for: what a test does next is the next input.
+    fn rest(&mut self, _timeout: Duration) -> bool {
+        self.pump();
+        true
+    }
+    fn keeps_frame(&self) -> bool {
+        true
+    }
+    fn keys_down(&self) -> Vec<Key> {
+        Vec::new()
+    }
+    fn is_key_down(&self, _key: Key) -> bool {
+        false
+    }
+    fn mouse_pos(&self) -> Option<(f64, f64)> {
+        POINTER.with(|p| p.borrow().at)
+    }
+    fn mouse_pos_clamped(&self) -> (f64, f64) {
+        let (w, h) = self.size;
+        let (x, y) = self.mouse_pos().unwrap_or((0.0, 0.0));
+        (x.clamp(0.0, w as f64), y.clamp(0.0, h as f64))
+    }
+    fn mouse_buttons(&self) -> [bool; 3] {
+        POINTER.with(|p| p.borrow().buttons)
+    }
+    fn wheel(&self) -> (f64, f64) {
+        POINTER.with(|p| p.borrow().wheel)
+    }
+    fn is_active(&mut self) -> bool {
+        true
+    }
+    fn set_title(&mut self, title: &str) {
+        self.title = title.to_string();
+    }
+    fn position(&self) -> (i64, i64) {
+        self.position
+    }
+    fn set_position(&mut self, x: i64, y: i64) {
+        self.position = (x, y);
+    }
+    fn set_topmost(&mut self, _topmost: bool) {}
+    fn set_cursor(&mut self, _cursor: Cursor) {}
+    fn set_cursor_visible(&mut self, _visible: bool) {}
+    fn clipboard(&mut self) -> Option<String> {
+        Some(CLIPBOARD.with(|c| c.borrow().clone()))
+    }
+    fn set_clipboard(&mut self, text: &str) -> bool {
+        CLIPBOARD.with(|c| *c.borrow_mut() = text.to_string());
+        true
+    }
+}
+
+fn headless_only(what: &str) -> Result<(), String> {
+    if on() {
+        return Ok(());
+    }
+    Err(format!(
+        "Headless.{what}: only a headless window takes made-up input; open one with SHINE_HEADLESS=1, or under `saule test`"
+    ))
+}
+
+fn button_slot(what: &str, button: i64) -> Result<usize, String> {
+    match button {
+        1..=3 => Ok((button - 1) as usize),
+        _ => Err(format!("Headless.{what}: the button is 1 (left), 2 (right) or 3 (middle), got {button}")),
+    }
+}
+
+/// `Headless.isOn()` — whether the window is a headless one.
+#[saule_export(class = "Headless", name = "isOn")]
+fn headless_is_on() -> bool {
+    on()
+}
+
+/// `Headless.moveMouse(x, y)` — the pointer is at (`x`, `y`), in the
+/// window's pixels.
+#[saule_export(class = "Headless", name = "moveMouse")]
+fn headless_move_mouse(x: f64, y: f64) -> Result<(), String> {
+    headless_only("moveMouse")?;
+    POINTER.with(|p| p.borrow_mut().at = Some((x, y)));
+    Ok(())
+}
+
+/// `Headless.pressMouse(button?)` — the button (1, the left, if not given)
+/// goes down where the pointer is.
+#[saule_export(class = "Headless", name = "pressMouse")]
+fn headless_press_mouse(button: Option<i64>) -> Result<(), String> {
+    headless_only("pressMouse")?;
+    let slot = button_slot("pressMouse", button.unwrap_or(1))?;
+    POINTER.with(|p| p.borrow_mut().buttons[slot] = true);
+    Ok(())
+}
+
+/// `Headless.releaseMouse(button?)` — the button comes up.
+#[saule_export(class = "Headless", name = "releaseMouse")]
+fn headless_release_mouse(button: Option<i64>) -> Result<(), String> {
+    headless_only("releaseMouse")?;
+    let slot = button_slot("releaseMouse", button.unwrap_or(1))?;
+    POINTER.with(|p| p.borrow_mut().buttons[slot] = false);
+    Ok(())
+}
+
+/// `Headless.scroll(dx, dy)` — the wheel turns, as `WheelMoved` reports it.
+#[saule_export(class = "Headless", name = "scroll")]
+fn headless_scroll(dx: f64, dy: f64) -> Result<(), String> {
+    headless_only("scroll")?;
+    POINTER.with(|p| {
+        let mut p = p.borrow_mut();
+        p.wheel_pending.0 += dx;
+        p.wheel_pending.1 += dy;
+    });
+    Ok(())
+}
+
+/// `Headless.advance(seconds)` — move the clock `Timer.getTime` reads on.
+#[saule_export(class = "Headless", name = "advance")]
+fn headless_advance(seconds: f64) -> Result<(), String> {
+    headless_only("advance")?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err("Headless.advance: the time must be a non-negative number".into());
+    }
+    pass(seconds);
+    Ok(())
+}
+
+/// Move the virtual clock on by `seconds`.
+pub(crate) fn pass(seconds: f64) {
+    let _ = now();
+    CLOCK.with(|c| {
+        let (start, moved) = c.get();
+        c.set((start, moved + seconds));
+    });
+}
+
+/// How far apart two pixels are: the largest difference in one channel.
+fn distance(a: u32, b: u32) -> u32 {
+    (0..4)
+        .map(|i| ((a >> (i * 8)) & 0xFF).abs_diff((b >> (i * 8)) & 0xFF))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The pixels of `actual` that differ from `expected` by more than
+/// `tolerance` in any channel, and a picture of where: `expected` faded to
+/// grey, with each differing pixel red. Pictures of different sizes differ
+/// everywhere.
+pub(crate) fn compare(expected: &Surface, actual: &Surface, tolerance: u32) -> (usize, Surface) {
+    let (w, h) = (expected.w.max(actual.w), expected.h.max(actual.h));
+    let mut diff = Surface::new(w, h);
+    let mut differing = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let at = |s: &Surface| (x < s.w && y < s.h).then(|| s.buf[y * s.w + x]);
+            let (a, b) = (at(expected), at(actual));
+            let differs = match (a, b) {
+                (Some(a), Some(b)) => distance(a, b) > tolerance,
+                _ => true,
+            };
+            diff.buf[y * w + x] = if differs {
+                differing += 1;
+                0xFFFF_0000
+            } else {
+                let p = a.unwrap_or(0);
+                let grey = (((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF)) / 3;
+                let light = 0xC0 + grey / 4;
+                0xFF00_0000 | (light << 16) | (light << 8) | light
+            };
+        }
+    }
+    (differing, diff)
+}
+
+/// `Graphics.compareImages(expected, actual, diff?, tolerance?)` — how many
+/// pixels the PNG at `actual` differs from the one at `expected` in, by more
+/// than `tolerance` (0 to 255, 0 if not given) in any channel. With `diff`,
+/// a picture of where they differ is written there when they do. Pictures
+/// of different sizes differ in every pixel.
+#[saule_export(class = "Graphics", name = "compareImages")]
+fn graphics_compare_images(
+    expected: String,
+    actual: String,
+    diff: Option<String>,
+    tolerance: Option<i64>,
+) -> Result<i64, String> {
+    let expected = crate::image::load(&expected)?;
+    let actual = crate::image::load(&actual)?;
+    let tolerance = tolerance.unwrap_or(0).clamp(0, 255) as u32;
+    let (differing, picture) = compare(&expected, &actual, tolerance);
+    if differing > 0
+        && let Some(path) = diff
+    {
+        crate::image::save(&picture, &path)?;
+    }
+    Ok(differing as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surface(w: usize, h: usize, fill: u32) -> Surface {
+        Surface {
+            buf: vec![fill; w * h],
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn equal_pictures_differ_nowhere() {
+        let a = surface(4, 3, 0xFF10_2030);
+        assert_eq!(compare(&a, &a, 0).0, 0);
+    }
+
+    #[test]
+    fn a_pixel_differs_by_more_than_the_tolerance() {
+        let a = surface(4, 3, 0xFF10_2030);
+        let mut b = surface(4, 3, 0xFF10_2030);
+        b.buf[5] = 0xFF10_2033;
+        b.buf[6] = 0xFF10_2040;
+        assert_eq!(compare(&a, &b, 4).0, 1);
+        assert_eq!(compare(&a, &b, 0).0, 2);
+        assert_eq!(compare(&a, &b, 0).1.buf[6], 0xFFFF_0000);
+    }
+
+    #[test]
+    fn pictures_of_different_sizes_differ_where_one_has_no_pixel() {
+        let a = surface(4, 3, 0xFF00_0000);
+        let b = surface(4, 4, 0xFF00_0000);
+        assert_eq!(compare(&a, &b, 0).0, 4);
+    }
+}

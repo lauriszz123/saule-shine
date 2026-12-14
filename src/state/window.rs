@@ -290,7 +290,8 @@ impl Engine {
         // Pace the loop: sleep off whatever time is left in this frame.
         let now = Instant::now();
         let mut idle = Duration::ZERO;
-        if now < self.next_frame {
+        // A test's window keeps time by `Headless.advance`, not by waiting.
+        if now < self.next_frame && !crate::headless::on() {
             idle = self.next_frame - now;
             std::thread::sleep(idle);
         }

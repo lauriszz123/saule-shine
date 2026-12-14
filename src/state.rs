@@ -29,7 +29,7 @@ pub(crate) use window::*;
 use std::cell::RefCell;
 use std::time::Instant;
 
-use backend::Backend;
+pub(crate) use backend::Backend;
 
 use crate::event::Event;
 use crate::keyboard::{self, KeyState};
@@ -184,7 +184,8 @@ pub fn create(width: i64, height: i64, title: &str, resizable: bool) -> Result<(
 /// [`crate::protocol`]). Otherwise, on Linux with no desktop session — no
 /// `DISPLAY`, no `WAYLAND_DISPLAY` — and a DRM device, the bare screen: Saule
 /// Linux, where the program itself is the display. `SHINE_BACKEND=console` or
-/// `desktop` overrides that guess. Everywhere else, a desktop window.
+/// `desktop` overrides that guess. Everywhere else, a desktop window. In a
+/// test, a window with no screen at all (see [`crate::headless`]).
 fn open_backend(
     title: &str,
     width: usize,
@@ -200,6 +201,9 @@ fn open_backend(
         return Ok(Box::new(client::Client::open(
             &service, title, width, height, resizable,
         )?));
+    }
+    if crate::headless::wanted() {
+        return Ok(Box::new(crate::headless::Headless::open(title, width, height)));
     }
     #[cfg(target_os = "linux")]
     if console::wanted() {
