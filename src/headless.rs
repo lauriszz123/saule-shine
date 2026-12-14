@@ -20,6 +20,9 @@
 //!   exactly as far along as the test says. Nothing waits: presenting does
 //!   not pace the frame, `Window.waitEvents` returns at once, and
 //!   `Timer.sleep` moves the clock on.
+//! - **Size.** `Headless.resize(width, height)` resizes the window, as a
+//!   tablet turned on its side does, and `Headless.setInsets` gives it the
+//!   strips a tablet's status bar and home bar draw over.
 //! - **Pictures.** `Graphics.captureScreenshot` writes what was drawn, and
 //!   `Graphics.compareImages` says how many pixels two pictures differ in.
 
@@ -55,6 +58,12 @@ struct Pointer {
 
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
+    /// A size a test asked the window to take (`Headless.resize`), taken
+    /// at the next pump.
+    static RESIZE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// The strips a display server would draw over (`Headless.setInsets`):
+    /// top, right, bottom, left.
+    static INSETS: Cell<(f64, f64, f64, f64)> = const { Cell::new((0.0, 0.0, 0.0, 0.0)) };
     static POINTER: RefCell<Pointer> = RefCell::new(Pointer::default());
     /// When the virtual clock started, and how far it has been moved.
     static CLOCK: Cell<(Option<Instant>, f64)> = const { Cell::new((None, 0.0)) };
@@ -150,7 +159,13 @@ impl Backend for Headless {
     fn backing_scale(&self) -> f64 {
         self.scale
     }
+    fn insets(&self) -> (f64, f64, f64, f64) {
+        INSETS.with(Cell::get)
+    }
     fn pump(&mut self) {
+        if let Some(size) = RESIZE.with(Cell::take) {
+            self.size = size;
+        }
         POINTER.with(|p| {
             let mut p = p.borrow_mut();
             p.wheel = std::mem::take(&mut p.wheel_pending);
@@ -274,6 +289,35 @@ fn headless_scroll(dx: f64, dy: f64) -> Result<(), String> {
         p.wheel_pending.0 += dx;
         p.wheel_pending.1 += dy;
     });
+    Ok(())
+}
+
+/// `Headless.resize(width, height)` — the window is made `width` by
+/// `height`, as a person resizing it or a tablet turned would: the next
+/// `Window.pollEvents` reports it `Resized`.
+#[saule_export(class = "Headless", name = "resize")]
+fn headless_resize(width: i64, height: i64) -> Result<(), String> {
+    headless_only("resize")?;
+    if width <= 0 || height <= 0 {
+        return Err(format!("Headless.resize: the size must be above 0, got {width} by {height}"));
+    }
+    RESIZE.with(|r| r.set(Some((width as usize, height as usize))));
+    Ok(())
+}
+
+/// `Headless.setInsets(top, right, bottom, left)` — the strips along the
+/// window's edges that a display server draws over, as `Window.getInsets`
+/// reports them: a tablet's status bar over the top of an app, and its home
+/// bar over the foot. Zero, as a window outside one has, until set.
+#[saule_export(class = "Headless", name = "setInsets")]
+fn headless_set_insets(top: f64, right: f64, bottom: f64, left: f64) -> Result<(), String> {
+    headless_only("setInsets")?;
+    for side in [top, right, bottom, left] {
+        if !side.is_finite() || side < 0.0 {
+            return Err("Headless.setInsets: each inset must be a number from 0 up".into());
+        }
+    }
+    INSETS.with(|i| i.set((top, right, bottom, left)));
     Ok(())
 }
 
