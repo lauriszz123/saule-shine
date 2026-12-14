@@ -73,6 +73,14 @@ pub(crate) struct Device {
     display: Display,
     /// "OpenGL ES 3.1 Mesa … · D3D12 (AMD Radeon RX 6700 XT)".
     pub(crate) description: String,
+    /// Whether each shape filled on its own (`gpu::fill`) is waited for
+    /// before the next: on WSL's D3D12 driver. There, enough of them
+    /// queued with what follows leaves the chip with work it never
+    /// finishes, and the next wait for it (an upload into the shape
+    /// atlas, `glFinish`) never returns, freezing the program. Each waited
+    /// for as it is drawn, the same work always finishes, so it is the
+    /// driver's, not the drawing's. No other driver needs it.
+    pub(crate) wait_on_fills: bool,
 }
 
 /// The plainest variant of each shader: an image as it is, a rectangle in
@@ -450,6 +458,7 @@ impl Device {
                 gl.get_parameter_string(glow::VERSION),
                 gl.get_parameter_string(glow::RENDERER)
             );
+            let wait_on_fills = description.contains("D3D12");
             Ok(Device {
                 gl,
                 present,
@@ -474,6 +483,7 @@ impl Device {
                 surface,
                 display,
                 description,
+                wait_on_fills,
             })
         }
     }

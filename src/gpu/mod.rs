@@ -842,6 +842,9 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
         }
         dev.bind_quad();
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        if dev.wait_on_fills {
+            gl.finish();
+        }
         gl.active_texture(glow::TEXTURE0);
     }
     true
