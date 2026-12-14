@@ -138,6 +138,7 @@ at once.
 
 - `SHINE_GPU=0` — no GPU: frames go through shared memory or minifb.
 - `SHINE_GPU_DRAW=0` — present through the GPU, but draw on the CPU.
+- `SHINE_HEADLESS_GPU=1` — a headless window (tests) draws on the GPU.
 - `SHINE_TRACE_PRESENT=1` — which way frames go, and which GPU.
 - `SHINE_TRACE_FRAMES=1` — frame times, copies between CPU and GPU, and
   shapes per batched draw; and, as it happens, any frame that took over a

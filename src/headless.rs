@@ -5,6 +5,8 @@
 //! only in memory: it draws on the CPU, at exactly the size asked for and at
 //! scale 1 (or `SHINE_HEADLESS_SCALE`), and shows nothing. So a test draws
 //! the same pixels on every machine, a CI runner and a WSL box included.
+//! With `SHINE_HEADLESS_GPU=1` it draws on the GPU instead, where there is
+//! one, for a test of what only the GPU draws (a program's shaders).
 //!
 //! Nothing outside the program moves such a window, so a test moves it:
 //!
@@ -82,6 +84,31 @@ pub(crate) struct Headless {
     scale: f64,
     title: String,
     position: (i64, i64),
+    gpu: Option<std::rc::Rc<crate::gpu::Device>>,
+}
+
+/// The GPU a headless window draws on, with `SHINE_HEADLESS_GPU=1`: a
+/// device with no window, as an app inside a display server has, so that
+/// what only the GPU draws (a program's own shaders) can be tested with no
+/// window on the screen. None without it, or where there is no GPU to have.
+fn headless_gpu() -> Option<std::rc::Rc<crate::gpu::Device>> {
+    if std::env::var("SHINE_HEADLESS_GPU").ok().as_deref() != Some("1") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match crate::gpu::Device::headless() {
+            Ok(dev) => Some(std::rc::Rc::new(dev)),
+            Err(e) => {
+                eprintln!("shine: SHINE_HEADLESS_GPU: no GPU to draw on ({e}); drawing on the CPU");
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 impl Headless {
@@ -99,6 +126,7 @@ impl Headless {
             scale,
             title: title.to_string(),
             position: (0, 0),
+            gpu: headless_gpu(),
         }
     }
 }
@@ -131,6 +159,9 @@ impl Backend for Headless {
     fn present(&mut self, _buf: &[u32], _w: usize, _h: usize) -> Result<(), String> {
         self.pump();
         Ok(())
+    }
+    fn gpu_device(&self) -> Option<std::rc::Rc<crate::gpu::Device>> {
+        self.gpu.clone()
     }
     /// Nothing to wait for: what a test does next is the next input.
     fn rest(&mut self, _timeout: Duration) -> bool {

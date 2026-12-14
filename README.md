@@ -604,7 +604,9 @@ Under `saule test` (which sets `SAULE_TEST`), or with `SHINE_HEADLESS=1`,
 opens a real one under `saule test` too. A headless window draws on the
 CPU at exactly the size asked for, at scale 1 (`SHINE_HEADLESS_SCALE` sets
 another), so the same program draws the same pixels on every machine, a CI
-runner included. Its clipboard is its own.
+runner included. Its clipboard is its own. `SHINE_HEADLESS_GPU=1` has it draw
+on the GPU instead (Linux), as an app inside a display server does, for
+testing what only the GPU draws: a program's own shaders.
 
 Nothing outside the program moves such a window, so the test does:
 
