@@ -616,7 +616,7 @@ Nothing outside the program moves such a window, so the test does:
 | `Headless.releaseMouse(button?)` | The button comes up |
 | `Headless.scroll(dx, dy)` | The wheel turns |
 | `Headless.advance(seconds)` | The clock `Timer.getTime` and `Timer.getDelta` read moves on |
-| `Keyboard.pressKey(name)`, `Keyboard.typeText(text)` | Keys and typed text, as on any window |
+| `Keyboard.pressKey(name, modifiers)`, `Keyboard.typeText(text)` | Keys, with `{"shift", "ctrl", "alt"}` held as asked, and typed text, as on any window |
 
 The next `Window.pollEvents` reports them as it would a real mouse and
 keyboard: moves, presses, releases, double-clicks, the wheel, typed text.

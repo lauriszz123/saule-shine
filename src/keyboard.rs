@@ -769,13 +769,30 @@ fn keyboard_type_text(text: String) {
     }
 }
 
-/// `Keyboard.pressKey(name)` — the key called `name` ("backspace",
-/// "return") pressed and let go of, as if on a keyboard: an on-screen
-/// keyboard's keys that are not text. Events only: `isDown` stays false.
+/// `Keyboard.pressKey(name, modifiers)` — the key called `name`
+/// ("backspace", "return") pressed and let go of, as if on a keyboard: an
+/// on-screen keyboard's keys that are not text. `modifiers` are held while
+/// it is: any of "shift", "ctrl" and "alt" (Ctrl+C, Shift+Tab). Events
+/// only: `isDown` stays false.
 #[saule_export(class = "Keyboard", name = "pressKey")]
-fn keyboard_press_key(name: String) -> Result<(), String> {
+fn keyboard_press_key(name: String, modifiers: Option<STable<SString>>) -> Result<(), String> {
     let key = parse_key(&name).ok_or_else(|| format!("no key called {name:?}"))?;
-    let mods = Modifiers::default();
+    let mut mods = Modifiers::default();
+    if let Some(held) = modifiers {
+        for value in held.to_vec()? {
+            match value.as_str() {
+                Some("shift") => mods.shift = true,
+                Some("ctrl") => mods.ctrl = true,
+                Some("alt") => mods.alt = true,
+                other => {
+                    return Err(format!(
+                        "Keyboard.pressKey: no modifier called {:?}; \"shift\", \"ctrl\" or \"alt\"",
+                        other.unwrap_or("")
+                    ));
+                }
+            }
+        }
+    }
     push_message(KeyMessage::Down { key, mods });
     push_message(KeyMessage::Up { key, mods });
     Ok(())
