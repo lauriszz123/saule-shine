@@ -26,6 +26,11 @@
 //!   finger to an older pad, in the middle of a scroll, and the one that
 //!   lifts last is on its way off the pad, not pointing. A pad that
 //!   counts two fingers and says where only one is scrolls by that one;
+//! - **a scroll keeps to the way it set off**: one that goes clearly
+//!   across, or clearly down, scrolls only that way until the fingers
+//!   lift ([`Rail`]), its carrying on too; so a sideways list scrolled
+//!   with fingers that drift a little does not scroll the page round it.
+//!   One that sets off at a slant scrolls both ways;
 //! - **a scroll let go of while moving carries on**, slowing, as a wheel
 //!   with some weight to it would ([`Pad::coast`]): until it has run
 //!   down, or the pad is touched again;
@@ -114,6 +119,37 @@ const COAST_TIME: f64 = 0.4;
 const COAST_ENDS: f64 = 0.04;
 /// How far back a scroll's speed as it is let go of is measured, seconds.
 const SPEED_OVER: f64 = 0.1;
+
+/// How far a scroll goes, in widths of the pad, before which way it goes
+/// is told (see [`Rail`]): a millimetre and a half or so.
+const RAILS_AFTER: f64 = 0.015;
+/// How many times further one way than the other a scroll goes to be
+/// kept to that way; nearer a slant than that, it scrolls both.
+const RAIL_SLANT: f64 = 2.0;
+
+/// Which way a touch's scroll goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rail {
+    /// Not told yet.
+    Unknown,
+    /// Across only.
+    Across,
+    /// Down (or up) only.
+    Down,
+    /// Both ways: it set off at a slant.
+    Both,
+}
+
+impl Rail {
+    /// `scroll` (across, down) kept to this way.
+    fn keep(self, scroll: (f64, f64)) -> (f64, f64) {
+        match self {
+            Rail::Across => (scroll.0, 0.0),
+            Rail::Down => (0.0, scroll.1),
+            Rail::Unknown | Rail::Both => scroll,
+        }
+    }
+}
 
 /// The most fingers a pad follows.
 const SLOTS: usize = 10;
@@ -257,6 +293,11 @@ pub(super) struct Pad {
     unsure: (f64, f64),
     /// What was scrolled lately, and when: its speed as it is let go of.
     scrolled: Vec<(f64, f64, f64)>,
+    /// Which way this touch's scroll goes, once it is known.
+    rail: Rail,
+    /// How far it went before that was told, in widths of the pad across
+    /// and down.
+    unrailed: (f64, f64),
     /// A scroll carrying on after it was let go of: its speed across and
     /// down, in pads a second.
     coasting: Option<(f64, f64)>,
@@ -282,6 +323,8 @@ impl Pad {
             sure: false,
             unsure: (0.0, 0.0),
             scrolled: Vec::new(),
+            rail: Rail::Unknown,
+            unrailed: (0.0, 0.0),
             coasting: None,
             touch: Touch::default(),
         }
@@ -330,6 +373,8 @@ impl Pad {
             return self.dragging.then_some(Tap::Hold);
         }
         self.let_go();
+        self.rail = Rail::Unknown;
+        self.unrailed = (0.0, 0.0);
         self.contacts.clear();
         self.at = None;
         self.began = None;
@@ -382,6 +427,31 @@ impl Pad {
         if speed.0.hypot(speed.1) >= COASTS_FROM {
             self.coasting = Some(speed);
         }
+    }
+
+    /// `scroll` (shares of the pad across and down) kept to the way this
+    /// touch's scroll goes; `went` is the same move in widths of the pad
+    /// both ways, which tells which way that is. Until it is told, it goes
+    /// the way it has gone further so far.
+    fn railed(&mut self, scroll: (f64, f64), went: (f64, f64)) -> (f64, f64) {
+        if self.rail != Rail::Unknown {
+            return self.rail.keep(scroll);
+        }
+        let far = (self.unrailed.0 + went.0, self.unrailed.1 + went.1);
+        self.unrailed = far;
+        let (across, down) = (far.0.abs(), far.1.abs());
+        if across.hypot(down) < RAILS_AFTER {
+            let so_far = if across >= down { Rail::Across } else { Rail::Down };
+            return so_far.keep(scroll);
+        }
+        self.rail = if across >= down * RAIL_SLANT {
+            Rail::Across
+        } else if down >= across * RAIL_SLANT {
+            Rail::Down
+        } else {
+            Rail::Both
+        };
+        self.rail.keep(scroll)
     }
 
     /// Whether a scroll let go of while moving is still carrying on: it
@@ -609,7 +679,7 @@ impl Pad {
             self.dragging = false;
         }
         if self.two {
-            let scroll = (across, dy / shape.height());
+            let scroll = self.railed((across, dy / shape.height()), (across, down));
             self.scrolled.push((at, scroll.0, scroll.1));
             self.scrolled.retain(|(then, _, _)| at - then <= SPEED_OVER * 2.0);
             return Motion { pointer: (0.0, 0.0), scroll };
@@ -1034,6 +1104,52 @@ mod tests {
         }
         // A good part of the pad further, over a second or two.
         assert!(total < -0.5 && frames > 30, "{total} in {frames} frames");
+    }
+
+    /// Two fingers moved `across` and `down` a report for eight reports
+    /// and lifted while moving: what they scrolled in all.
+    fn slanted(across: i32, down: i32) -> (Pad, (f64, f64)) {
+        let mut pad = pad(false);
+        pad.touched(true, at(0), false);
+        finger(&mut pad, 0, 1, 1000, 1500);
+        finger(&mut pad, 1, 2, 1600, 1500);
+        report(&mut pad, 0);
+        let mut total = (0.0, 0.0);
+        for n in 1..=8 {
+            finger(&mut pad, 0, 1, 1000 + n * across, 1500 + n * down);
+            finger(&mut pad, 1, 2, 1600 + n * across, 1500 + n * down);
+            let moved = report(&mut pad, n as u32);
+            total = (total.0 + moved.scroll.0, total.1 + moved.scroll.1);
+        }
+        finger(&mut pad, 0, -1, 0, 0);
+        finger(&mut pad, 1, -1, 0, 0);
+        pad.touched(false, at(200), false);
+        (pad, total)
+    }
+
+    #[test]
+    fn a_scroll_across_that_drifts_down_scrolls_only_across() {
+        let (mut pad, total) = slanted(-100, 20);
+        assert!(total.0 < -0.15 && total.1 == 0.0, "{total:?}");
+        // Nor does it drift once let go of.
+        let first = pad.coast(1.0 / 60.0);
+        assert!(first.0 < 0.0 && first.1 == 0.0, "{first:?}");
+        // And the other way about.
+        let (_, total) = slanted(15, -100);
+        assert!(total.1 < -0.2 && total.0 == 0.0, "{total:?}");
+    }
+
+    #[test]
+    fn a_scroll_that_sets_off_at_a_slant_scrolls_both_ways() {
+        let (_, total) = slanted(80, 80);
+        assert!(total.0 > 0.1 && total.1 > 0.1, "{total:?}");
+    }
+
+    #[test]
+    fn a_scroll_scrolls_from_the_start_while_its_way_is_told() {
+        // A slow start, under a millimetre a report: all of it scrolls.
+        let (_, slow) = slanted(0, 30);
+        assert!(slow.1 > 0.9 * 8.0 * 30.0 / 3000.0 && slow.0 == 0.0, "{slow:?}");
     }
 
     #[test]
