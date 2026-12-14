@@ -45,6 +45,14 @@ impl Renderer {
         Ok(())
     }
 
+    /// Let go of every shader, as the window closes: each is a program on
+    /// the GPU, freed while the GPU's context is still there.
+    pub(crate) fn drop_shaders(&mut self) {
+        self.shader = None;
+        self.shaders.clear();
+        self.free_shaders.clear();
+    }
+
     /// Draw images through the shader `handle` from now on; `None` for as
     /// they are.
     pub(crate) fn set_shader(&mut self, handle: Option<i64>) -> Result<(), String> {

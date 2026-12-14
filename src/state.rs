@@ -85,9 +85,13 @@ pub struct Engine {
 }
 
 impl Drop for Engine {
-    /// The renderer's textures go before the backend does: they live on its
-    /// GPU context, and the window that context draws on goes with it.
+    /// The renderer's textures and shaders go before the backend does: they
+    /// live on its GPU context, and the window that context draws on goes
+    /// with it. A shader holds the GPU device, so one kept until the end
+    /// would keep the device past the context, and free both on a context
+    /// that is gone.
     fn drop(&mut self) {
+        self.r.drop_shaders();
         self.r.detach_gpu(false);
     }
 }
