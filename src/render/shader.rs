@@ -138,7 +138,9 @@ impl Renderer {
     /// `w` × `h` in the current coordinates, into canvas `handle`, made to
     /// fit it: smaller, when the canvas is, each of its pixels a mix of
     /// the ones it stands for. What an effect over what is already drawn
-    /// starts from.
+    /// starts from. Where the rectangle is off the target, the canvas is
+    /// clear: the rest is where it is in the rectangle, not stretched over
+    /// the whole canvas.
     pub(crate) fn capture(&mut self, handle: i64, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
         let idx = self.canvas_index(handle, "Graphics.capture")?;
         if self.target == Some(idx) {
@@ -156,15 +158,21 @@ impl Renderer {
             (x0, y0, x1, y1) = (x0.min(px), y0.min(py), x1.max(px), y1.max(py));
         }
         let (tw, th) = self.target_size();
-        let region = Rect { x0: x0.floor(), y0: y0.floor(), x1: x1.ceil(), y1: y1.ceil() }
-            .intersect(&Rect::surface(tw, th));
+        let whole = Rect { x0: x0.floor(), y0: y0.floor(), x1: x1.ceil(), y1: y1.ceil() };
+        let region = whole.intersect(&Rect::surface(tw, th));
         let (rw, rh) = (region.x1 - region.x0, region.y1 - region.y0);
-        if rw <= 0.0 || rh <= 0.0 {
+        let (fw, fh) = (whole.x1 - whole.x0, whole.y1 - whole.y0);
+        let partial = region != whole;
+        if rw <= 0.0 || rh <= 0.0 || fw <= 0.0 || fh <= 0.0 {
+            self.clear_canvas(idx);
             return Ok(());
         }
-        // The region stretched over the whole canvas, replacing what was
-        // there, a pixel a mix of its neighbours.
-        let xform = Transform::scaling(cw as f64 / rw, ch as f64 / rh);
+        // The rectangle over the whole canvas, the part of it on the target
+        // where it is in it, replacing what was there, a pixel a mix of its
+        // neighbours.
+        let (sx, sy) = (cw as f64 / fw, ch as f64 / fh);
+        let xform = Transform::translation((region.x0 - whole.x0) * sx, (region.y0 - whole.y0) * sy)
+            .then(&Transform::scaling(sx, sy));
         let paint = Paint {
             color: [1.0; 4],
             blend: BlendMode::Replace,
@@ -181,6 +189,9 @@ impl Renderer {
             && self.sync_gpu(into, true).is_ok()
             && let (Some(src), Some(dst)) = (self.texture(source), self.texture(into))
         {
+            if partial {
+                gpu::clear(dst, [0.0; 4], gpu::Clip { x0: 0, y0: 0, x1: cw, y1: ch });
+            }
             let drawn = gpu::blit(
                 dst,
                 src,
@@ -213,11 +224,25 @@ impl Renderer {
             Which::Screen => Some(&self.screen),
             Which::Canvas(i) => self.canvases[i].value.as_ref(),
         };
+        if partial {
+            canvas.clear([0.0; 4], Rect::surface(cw, ch));
+        }
         if let Some(from) = from {
             raster::blit_surface_sub(&mut canvas, from, region, &xform, &paint);
         }
         self.canvases[idx].value = Some(canvas);
         self.touch_cpu(into);
         Ok(())
+    }
+
+    /// Canvas `idx` made clear: a capture of nothing.
+    fn clear_canvas(&mut self, idx: usize) {
+        let into = Which::Canvas(idx);
+        self.sync_cpu(into);
+        if let Some(canvas) = self.canvases[idx].value.as_mut() {
+            let (cw, ch) = (canvas.w, canvas.h);
+            canvas.clear([0.0; 4], Rect::surface(cw, ch));
+        }
+        self.touch_cpu(into);
     }
 }

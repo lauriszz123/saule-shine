@@ -788,6 +788,57 @@ fn a_capture_is_what_was_on_the_target_made_to_fit() {
     }
 }
 
+#[test]
+fn a_capture_partly_off_the_target_is_where_it_is_not_stretched() {
+    for gpu in [true, false] {
+        let mut r = if gpu {
+            let Some(r) = on_a_gpu() else {
+                eprintln!("skipped: no GPU");
+                continue;
+            };
+            r
+        } else {
+            Renderer::headless(160, 120)
+        };
+        r.clear(Some((0.0, 0.0, 0.0, 1.0)));
+        // A white band across, from 100 to 110 down, and one down, from 10
+        // to 20 across.
+        r.set_color(1.0, 1.0, 1.0, 1.0);
+        r.rectangle("fill", 0.0, 100.0, 160.0, 10.0, 0.0, 0.0).unwrap();
+        r.rectangle("fill", 10.0, 0.0, 10.0, 120.0, 0.0, 0.0).unwrap();
+        let read = |r: &mut Renderer, canvas: i64, x: usize, y: usize, wide: usize| {
+            let idx = r.canvas_index(canvas, "test").unwrap();
+            r.sync_cpu(Which::Canvas(idx));
+            channels(r.canvases[idx].value.as_ref().unwrap().buf[y * wide + x])
+        };
+
+        // Running off the bottom: from 60 down to 180, a sixth to a pixel.
+        // The band is at 40 to 50 in it, pixels 6.7 to 8.3; past 60 in it
+        // there is nothing.
+        let below = r.new_canvas(20, 20).unwrap();
+        r.capture(below, 40.0, 60.0, 120.0, 120.0).unwrap();
+        let band = read(&mut r, below, 10, 7, 20);
+        let over = read(&mut r, below, 10, 2, 20);
+        let off = read(&mut r, below, 10, 15, 20);
+        assert!(band[0] == 255 && band[1] > 200, "gpu {gpu}: the band where it is: {band:?}");
+        assert!(over[0] == 255 && over[1] < 30, "gpu {gpu}: black over it: {over:?}");
+        assert_eq!(off[0], 0, "gpu {gpu}: clear off the target: {off:?}");
+
+        // Running off the left: from -60 across to 100, a tenth to a pixel.
+        // The column is at 70 to 80 in it, pixel 7; nothing before 60.
+        let left = r.new_canvas(16, 12).unwrap();
+        r.capture(left, -60.0, 0.0, 160.0, 120.0).unwrap();
+        let column = read(&mut r, left, 7, 3, 16);
+        let before = read(&mut r, left, 2, 3, 16);
+        assert!(column[0] == 255 && column[1] > 200, "gpu {gpu}: the column where it is: {column:?}");
+        assert_eq!(before[0], 0, "gpu {gpu}: clear off the target: {before:?}");
+
+        // Wholly off: clear, not what was in the canvas before.
+        r.capture(left, 200.0, 0.0, 50.0, 50.0).unwrap();
+        assert_eq!(read(&mut r, left, 7, 3, 16)[0], 0, "gpu {gpu}: wholly off");
+    }
+}
+
 /// How long a frame of an ordinary window takes to hand to the GPU: cards,
 /// key caps, lines of text and icons, as a page of Settings has them.
 /// Not a test: `cargo test --release -- --ignored --nocapture a_frame_of`,
