@@ -380,6 +380,9 @@ impl Client {
         if dev.egl.as_ref().is_none_or(|egl| !egl.can_export()) {
             return Err("the driver can't share buffers".into());
         }
+        if dev.apart {
+            return Err("drawing on another chip than the display server's".into());
+        }
         self.committed()?;
         if !self.input.open {
             return Ok(());

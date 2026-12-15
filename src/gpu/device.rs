@@ -86,6 +86,11 @@ pub(crate) struct Device {
     /// has less those the rest of the shader takes, a thousand at most.
     /// At least 176 on any OpenGL ES 3 chip; 0 where it has too few.
     pub(crate) most_edges: usize,
+    /// Drawing on a chip the screen is not on (a laptop's second one,
+    /// asked for with `SHINE_APP_GPU=discrete`): its buffers are laid out
+    /// for it, and are not handed to a display server drawing on the
+    /// other chip, but read back (`state::client`).
+    pub(crate) apart: bool,
 }
 
 /// The plainest variant of each shader: an image as it is, a rectangle in
@@ -302,17 +307,27 @@ impl Device {
 
         prefer_host_gpu();
 
-        // The first device that will start: some listed ones (a GPU the
-        // driver can't open in this environment) refuse to.
+        // The first device that will start, best first (`rank`): some
+        // listed ones (a GPU the driver can't open in this environment)
+        // refuse to.
+        let discrete = std::env::var_os("SHINE_APP_GPU").is_some_and(|v| v == "discrete");
+        let mut devices: Vec<(u8, bool, egl::device::Device)> = egl::device::Device::query_devices()
+            .map_err(|e| format!("no EGL devices: {e}"))?
+            .map(|device| {
+                let on_screen = on_screen(device.drm_device_node_path());
+                (rank(on_screen, discrete), on_screen == Some(false), device)
+            })
+            .collect();
+        devices.sort_by_key(|(rank, _, _)| *rank);
         let mut errors = Vec::new();
         let mut display = None;
-        for device in egl::device::Device::query_devices()
-            .map_err(|e| format!("no EGL devices: {e}"))?
-        {
+        let mut apart = false;
+        for (_, elsewhere, device) in &devices {
             // SAFETY: a device EGL listed, and no native display.
-            match unsafe { egl::display::Display::with_device(&device, None) } {
+            match unsafe { egl::display::Display::with_device(device, None) } {
                 Ok(found) => {
                     display = Some(found);
+                    apart = *elsewhere;
                     break;
                 }
                 Err(e) => errors.push(format!("{:?}: {e}", device.drm_device_node_path())),
@@ -336,12 +351,14 @@ impl Device {
             .map_err(|e| format!("no EGL context: {e}"))?
             .make_current_surfaceless()
             .map_err(|e| format!("cannot use the EGL context: {e}"))?;
-        Device::finish(
+        let mut device = Device::finish(
             Display::Egl(display),
             PossiblyCurrentContext::Egl(context),
             None,
             (1, 1),
-        )
+        )?;
+        device.apart = apart;
+        Ok(device)
     }
 
     /// OpenGL ES, not desktop OpenGL: which header a shader gets.
@@ -496,6 +513,7 @@ impl Device {
                 description,
                 wait_on_fills,
                 most_edges,
+                apart: false,
             })
         }
     }
@@ -641,6 +659,32 @@ fn current_on_nothing(context: NotCurrentContext) -> glutin::error::Result<Possi
     }
 }
 
+/// Whether the screen is on the chip of the DRM device at `node`
+/// (`/dev/dri/renderD129`), as the firmware chose it (`boot_vga`); `None`
+/// for a device with no node (Mesa's software renderer), or one the
+/// system says nothing of.
+#[cfg(target_os = "linux")]
+fn on_screen(node: Option<&std::path::Path>) -> Option<bool> {
+    let name = node?.file_name()?;
+    let said = std::fs::read_to_string(std::path::Path::new("/sys/class/drm").join(name).join("device/boot_vga")).ok()?;
+    Some(said.trim() == "1")
+}
+
+/// The order EGL's devices are tried in, lowest first: the chip the
+/// screen is on, then any other, then those of no chip (Mesa's software
+/// renderer). Another chip is a laptop's second one, which is powered off
+/// while nothing draws on it: a program that took it without asking
+/// would keep it on. `discrete` (`SHINE_APP_GPU=discrete`) asks for it:
+/// another chip first.
+#[cfg(target_os = "linux")]
+fn rank(on_screen: Option<bool>, discrete: bool) -> u8 {
+    match (on_screen, discrete) {
+        (Some(true), false) | (Some(false), true) => 0,
+        (Some(_), _) => 1,
+        (None, _) => 2,
+    }
+}
+
 /// Under WSL the GPU is Windows', reached through Mesa's D3D12 driver
 /// (`/dev/dxg`), but Mesa doesn't pick that driver by itself on WSLg's X
 /// server and draws on the CPU instead (llvmpipe), which is slower than not
@@ -737,5 +781,25 @@ fn keep_driver_loaded() {
                 libc::dlclose(handle);
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::rank;
+
+    /// A laptop: Intel's chip with the screen, a GeForce beside it, and
+    /// Mesa's software renderer. A program takes Intel's, which leaves
+    /// the GeForce off, unless it asks for the other.
+    #[test]
+    fn the_screens_chip_first_unless_the_other_is_asked_for() {
+        let devices = [(Some(false), "geforce"), (None, "software"), (Some(true), "intel")];
+        let order = |discrete: bool| {
+            let mut sorted: Vec<_> = devices.iter().map(|(on, name)| (rank(*on, discrete), *name)).collect();
+            sorted.sort();
+            sorted.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(order(false), ["intel", "geforce", "software"]);
+        assert_eq!(order(true), ["geforce", "intel", "software"]);
     }
 }

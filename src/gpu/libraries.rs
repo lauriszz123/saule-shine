@@ -16,7 +16,11 @@
 //!   (`dri/`) are looked for there, by `GBM_BACKENDS_PATH` and
 //!   `LIBGL_DRIVERS_PATH`, set only while the GPU starts and taken away
 //!   again: the programs this one starts (a terminal's shell, a browser)
-//!   draw with the system's own Mesa, which the folder's may not match.
+//!   draw with the system's own Mesa, which the folder's may not match;
+//! - where its libEGL is libglvnd's, which loads each vendor's EGL by a
+//!   file naming it, those files (`egl_vendor.d/`) and the platforms a
+//!   vendor draws on (`egl_external_platform.d/`: NVIDIA's on GBM) are
+//!   looked for there as well, the same way.
 //!
 //! Without `SHINE_GL_DIR`, or where the folder is not there, nothing
 //! changes.
@@ -34,6 +38,7 @@ const FIRST: &[&str] = &[
     "libdrm_radeon.so.1",
     "libdrm_nouveau.so.2",
     "libglapi.so.0",
+    "libGLdispatch.so.0",
 ];
 
 /// And last, after every `libgallium*.so`.
@@ -57,6 +62,8 @@ pub(crate) fn with_own<T>(start: impl FnOnce() -> T) -> T {
     let set = [
         ("GBM_BACKENDS_PATH", folder.join("gbm")),
         ("LIBGL_DRIVERS_PATH", folder.join("dri")),
+        ("__EGL_VENDOR_LIBRARY_DIRS", folder.join("egl_vendor.d")),
+        ("__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS", folder.join("egl_external_platform.d")),
     ]
     .into_iter()
     .filter(|(name, path)| path.is_dir() && std::env::var_os(name).is_none())
@@ -149,6 +156,25 @@ mod tests {
             names,
             ["libdrm.so.2", "libdrm_intel.so.1", "libgallium-26.0.8.so", "libgbm.so.1", "libEGL.so.1"]
         );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A pack that goes through libglvnd: its dispatch opened before its
+    /// libEGL, which needs it, so that it is the folder's and not another
+    /// on the system.
+    #[test]
+    fn libglvnds_dispatch_before_its_egl() {
+        let folder = std::env::temp_dir().join(format!("shine-glvnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["libEGL.so.1", "libEGL_mesa.so.0", "libGLdispatch.so.0", "libgbm.so.1", "libdrm.so.2"] {
+            std::fs::write(folder.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = in_order(&folder)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["libdrm.so.2", "libGLdispatch.so.0", "libgbm.so.1", "libEGL.so.1"]);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
