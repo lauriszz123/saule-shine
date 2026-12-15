@@ -474,12 +474,11 @@ impl Renderer {
         let target = self.which_target();
         self.prepare_target(target);
 
+        // A gradient over a rectangle too: the shader works out both the
+        // ramp and the rectangle's edges, so no mask goes up for it (a
+        // window's background, a whole screen of pixels a frame).
         let paths = self.scratch.paths.paths();
-        let rect = if paint.gradient.is_none() {
-            raster::axis_aligned_rect(paths)
-        } else {
-            None
-        };
+        let rect = raster::axis_aligned_rect(paths);
         // A shape drawn before, at a place a whole number of pixels from
         // where it was: its coverage is in the shape atlas.
         if rect.is_none()

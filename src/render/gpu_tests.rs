@@ -394,6 +394,23 @@ const SCENES: &[(&str, Scene)] = &[
         r.circle("fill", 80.0, 90.0, 28.0, None)?;
         r.rectangle("fill", 120.3, 70.2, 30.0, 40.0, 6.0, 6.0)
     }),
+    ("a gradient down a rectangle on parts of pixels, a window's background", |r| {
+        backdrop(r);
+        let stops = [
+            Stop { at: 0.0, color: [0.3, 0.5, 0.9, 1.0] },
+            Stop { at: 1.0, color: [0.7, 0.8, 0.95, 1.0] },
+        ];
+        let down = GradientKind::Linear { x0: 0.0, y0: 3.5, x1: 0.0, y1: 110.0 };
+        r.set_gradient(Gradient::new(down, &stops)?);
+        r.rectangle("fill", 2.25, 3.5, 150.5, 106.5, 0.0, 0.0)?;
+        let across = GradientKind::Linear { x0: 20.0, y0: 0.0, x1: 140.0, y1: 0.0 };
+        let faded = [
+            Stop { at: 0.0, color: [1.0, 0.9, 0.2, 0.3] },
+            Stop { at: 1.0, color: [0.2, 0.9, 0.6, 0.8] },
+        ];
+        r.set_gradient(Gradient::new(across, &faded)?);
+        r.rectangle("fill", 20.6, 40.4, 120.0, 30.3, 0.0, 0.0)
+    }),
     ("large rounded panels: their middles plain, the shader on the bands round them", |r| {
         backdrop(r);
         r.set_color(0.9, 0.8, 0.7, 0.6);
@@ -1028,4 +1045,24 @@ fn a_rounded_shape_moving_by_parts_of_a_pixel_is_no_new_shape() {
     assert!(r.screen_texture().is_some(), "drawn on the CPU");
     r.sync_cpu(Which::Screen);
     assert!(r.screen.buf.iter().any(|&p| p != 0), "nothing drawn");
+}
+
+/// A gradient over a whole window, as a window's background is: the GPU
+/// works out its edges and its ramp, with no coverage from the CPU going
+/// up for it (on a tablet, a million pixels a frame).
+#[test]
+fn a_gradient_rectangle_needs_no_coverage_from_the_cpu() {
+    let Some(mut r) = on_a_gpu() else {
+        eprintln!("skipped: no GPU");
+        return;
+    };
+    let stops = [
+        Stop { at: 0.0, color: [0.3, 0.5, 0.9, 1.0] },
+        Stop { at: 1.0, color: [0.7, 0.8, 0.95, 1.0] },
+    ];
+    let down = GradientKind::Linear { x0: 0.0, y0: 0.0, x1: 0.0, y1: 120.0 };
+    r.set_gradient(Gradient::new(down, &stops).unwrap());
+    r.rectangle("fill", 0.0, 0.0, 160.0, 120.5, 0.0, 0.0).unwrap();
+    assert!(r.screen_texture().is_some(), "not drawn on the GPU");
+    assert!(r.scratch.mask.is_empty(), "its coverage went up from the CPU");
 }
