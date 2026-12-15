@@ -96,7 +96,8 @@ impl Console {
             _vt: vt,
             cursor: Cursor::Arrow,
             cursor_visible: true,
-            touch_hidden: false,
+            // Hidden from the start where only a finger points (`Input::open`).
+            touch_hidden: crate::pointer::touching(),
             hardware_cursor: false,
             shown: None,
             motion_told: Instant::now(),

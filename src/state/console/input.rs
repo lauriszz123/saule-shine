@@ -453,6 +453,14 @@ impl Input {
             happened: 0,
         };
         input.scan();
+        // A touchscreen and nothing else to point with (a tablet, a
+        // phone): the pointer starts as a finger, not drawn in the middle
+        // of the screen until the first touch. A mouse or touchpad moved
+        // shows it again, as ever.
+        let kinds: Vec<Kind> = input.devices.iter().filter_map(|d| d.found.as_ref().map(|f| f.kind)).collect();
+        if starts_as_finger(&kinds) {
+            crate::pointer::set_touching(true);
+        }
         input
     }
 
@@ -1103,3 +1111,29 @@ mod position_tests {
     }
 }
 
+/// Whether the pointer starts as a finger with these devices: a
+/// touchscreen, and no mouse, touchpad or drawing tablet.
+fn starts_as_finger(kinds: &[Kind]) -> bool {
+    kinds.contains(&Kind::Touchscreen)
+        && !kinds
+            .iter()
+            .any(|k| matches!(k, Kind::Mouse | Kind::Touchpad | Kind::Tablet))
+}
+
+#[cfg(test)]
+mod finger_tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_starts_as_a_finger_on_a_touchscreen_alone() {
+        // A tablet: its screen and its buttons' keyboard.
+        assert!(starts_as_finger(&[Kind::Touchscreen, Kind::Keyboard]));
+        // A tablet in its keyboard dock, with a touchpad; a laptop with a
+        // touchscreen and a mouse: the pointer as ever.
+        assert!(!starts_as_finger(&[Kind::Touchscreen, Kind::Keyboard, Kind::Touchpad]));
+        assert!(!starts_as_finger(&[Kind::Touchscreen, Kind::Mouse]));
+        // No touchscreen at all.
+        assert!(!starts_as_finger(&[Kind::Keyboard, Kind::Mouse]));
+        assert!(!starts_as_finger(&[]));
+    }
+}
