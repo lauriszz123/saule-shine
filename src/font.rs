@@ -639,7 +639,26 @@ static FALLBACKS: Mutex<Vec<Fallback>> = Mutex::new(Vec::new());
 /// kilobytes of the file where parsing reads all of it (a CJK face is
 /// tens of megabytes, a second and more on a tablet's processor).
 fn fallback_for(ch: char) -> Option<Arc<Font>> {
-    fallback_from(fallback_candidates(), &FALLBACKS, ch)
+    fallback_from(fallback_files(), &FALLBACKS, ch)
+}
+
+/// The fallback faces' files in the order they are asked, each one's
+/// common part (see [`common_part`]) before it where there is one: a key's
+/// label (⇧, ⌫, ⏎) is in DejaVu Sans's few hundred common outlines, and
+/// parsing its six thousand for it held the on-screen keyboard's first
+/// frame for 400 ms on a tablet.
+fn fallback_files() -> &'static [&'static str] {
+    static FILES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| {
+        let mut files = Vec::new();
+        for &path in fallback_candidates() {
+            if let Some(part) = common_part(path) {
+                files.push(&*Box::leak(part.into_boxed_str()));
+            }
+            files.push(path);
+        }
+        files
+    })
 }
 
 fn fallback_from(candidates: &[&str], chain: &Mutex<Vec<Fallback>>, ch: char) -> Option<Arc<Font>> {
@@ -725,7 +744,7 @@ fn maps(map: &[u8], ch: char) -> bool {
 /// The file of the first fallback face that has `ch`.
 fn fallback_path_for(ch: char) -> Option<&'static str> {
     let face = fallback_for(ch)?;
-    let candidates = fallback_candidates();
+    let candidates = fallback_files();
     let chain = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
     chain
         .iter()
