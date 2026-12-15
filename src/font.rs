@@ -673,7 +673,7 @@ fn fallback_from(candidates: &[&str], chain: &Mutex<Vec<Fallback>>, ch: char) ->
                 // The shared parse: a fallback may be the very file the
                 // UI's own face came from (a symbol no face has ends up
                 // asking them all), and that must not parse it a second time.
-                match shared_face(path) {
+                match parsed_for(path, ch) {
                     Ok(face) => {
                         chain[i] = Fallback::Parsed(face.clone());
                         if face.has_glyph(ch) {
@@ -727,7 +727,31 @@ fn whole_with(path: &str, ch: char) -> Option<Arc<Font>> {
     if !has {
         return None;
     }
-    shared_face(path).ok().filter(|face| face.has_glyph(ch))
+    parsed_for(path, ch).ok().filter(|face| face.has_glyph(ch))
+}
+
+/// [`shared_face`], for a whole face or a fallback read because `ch` was
+/// drawn: the first read of each file is said on standard error (into the
+/// session's log, and so the report): which file, for which character,
+/// and what it took, since a whole face is megabytes held for as long as
+/// the program runs.
+fn parsed_for(path: &str, ch: char) -> Result<Arc<Font>, String> {
+    let known = FACES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(file, _)| file == path);
+    let start = std::time::Instant::now();
+    let face = shared_face(path)?;
+    if !known {
+        eprintln!("{}", read_note(path, ch, face.glyph_count(), start.elapsed()));
+    }
+    Ok(face)
+}
+
+/// What [`parsed_for`] says of a font file it read.
+fn read_note(path: &str, ch: char, outlines: u16, took: std::time::Duration) -> String {
+    format!(
+        "shine: read {path} for U+{:04X} ({outlines} outlines, {:.0} ms)",
+        ch as u32,
+        took.as_secs_f64() * 1000.0
+    )
 }
 
 /// Whether the character map `map` (see [`character_map`]) has `ch`.
@@ -1247,6 +1271,12 @@ mod tests {
         let huge = FontRes::from_file(&path, 300.0).unwrap();
         assert!(huge.whole.is_none());
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn a_font_read_for_a_character_is_said_with_what_it_took() {
+        let note = read_note("/usr/share/fonts/Sans.ttf", 'Ω', 6253, std::time::Duration::from_millis(312));
+        assert_eq!(note, "shine: read /usr/share/fonts/Sans.ttf for U+03A9 (6253 outlines, 312 ms)");
     }
 
     #[test]
