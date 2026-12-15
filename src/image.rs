@@ -35,7 +35,11 @@ pub fn decode(bytes: &[u8], path: &str) -> Result<Surface, String> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return decode_jpeg(bytes, path);
     }
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // A palette (as most of Ubuntu's and Flathub's small icons are) to
+    // RGB, its transparency (tRNS) to alpha, and 1, 2 or 4 bits a sample
+    // to 8: what the loop below reads.
+    decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Graphics.newImage: {path:?} is not a readable PNG: {e}"))?;
@@ -63,8 +67,8 @@ pub fn decode(bytes: &[u8], path: &str) -> Result<Surface, String> {
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Rgb => 3,
         png::ColorType::Rgba => 4,
-        // `read_info` expands palettes to RGB/RGBA for us, so reaching this arm
-        // would mean the decoder changed under us.
+        // `EXPAND` makes a palette RGB or RGBA, so reaching this arm would
+        // mean the decoder changed under us.
         png::ColorType::Indexed => {
             return Err(format!(
                 "Graphics.newImage: {path:?} uses an indexed palette the decoder did not expand"
@@ -201,6 +205,42 @@ mod tests {
         assert_eq!((surface.w, surface.h), (2, 1));
         assert_eq!(surface.buf[0], 0xFFFF_0000);
         assert_eq!(surface.buf[1], 0x8000_00FF);
+    }
+
+    #[test]
+    fn a_palette_picture_is_read_with_its_transparency() {
+        // Two colours, red and half-transparent blue (tRNS), one pixel each.
+        let path = std::env::temp_dir().join("saule_image_palette.png");
+        let file = std::fs::File::create(&path).expect("create fixture");
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 1);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(vec![255, 0, 0, 0, 0, 255]);
+        encoder.set_trns(vec![255, 128]);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&[0, 1]).expect("pixels");
+        drop(writer);
+        let Ok(surface) = load(path.to_str().unwrap()) else {
+            panic!("decode failed");
+        };
+        assert_eq!(surface.buf, vec![0xFFFF_0000, 0x8000_00FF]);
+    }
+
+    #[test]
+    fn a_picture_of_few_bits_is_read() {
+        // Greyscale, one bit a pixel: black then white.
+        let path = std::env::temp_dir().join("saule_image_bits.png");
+        let file = std::fs::File::create(&path).expect("create fixture");
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::One);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&[0b0100_0000]).expect("pixels");
+        drop(writer);
+        let Ok(surface) = load(path.to_str().unwrap()) else {
+            panic!("decode failed");
+        };
+        assert_eq!(surface.buf, vec![0xFF00_0000, 0xFFFF_FFFF]);
     }
 
     #[test]
