@@ -169,8 +169,8 @@ impl FontRes {
         } else {
             // The rest of the same face first, where this is its common
             // part: the same letterforms, and the same widths.
-            let whole = self.whole.as_deref().and_then(|path| shared_face(path).ok());
-            fallback = whole.filter(|face| face.has_glyph(ch)).or_else(|| fallback_for(ch));
+            let whole = self.whole.as_deref().and_then(|path| whole_with(path, ch));
+            fallback = whole.or_else(|| fallback_for(ch));
             fallback.as_deref().unwrap_or(&self.face)
         };
 
@@ -315,9 +315,7 @@ impl FontRes {
             let end = at + ch.len_utf8();
             let path = if is_invisible(ch) {
                 None
-            } else if self.face.has_glyph(ch)
-                || self.whole.as_deref().and_then(|w| shared_face(w).ok()).is_some_and(|f| f.has_glyph(ch))
-            {
+            } else if self.face.has_glyph(ch) || self.whole.as_deref().and_then(|w| whole_with(w, ch)).is_some() {
                 Some(own.clone())
             } else {
                 Some(fallback_path_for(ch).map(str::to_string).unwrap_or_else(|| own.clone()))
@@ -624,37 +622,104 @@ fn shared_face(path: &str) -> Result<Arc<Font>, String> {
     Ok(face)
 }
 
-/// The host's fallback faces, in [`fallback_candidates`] order, as far as they
-/// have been needed: `None` for a file that is missing or doesn't parse.
-static FALLBACKS: Mutex<Vec<Option<Arc<Font>>>> = Mutex::new(Vec::new());
+/// A fallback face, in [`fallback_candidates`] order, as far as it has been
+/// looked at: not there (missing, or not a font), its map of characters
+/// alone, or parsed whole once a character it has was asked for.
+enum Fallback {
+    Missing,
+    Mapped(Vec<u8>),
+    Parsed(Arc<Font>),
+}
 
-/// The first fallback face that has `ch`, parsing further faces only when
-/// the ones already parsed lack it.
+/// The host's fallback faces, as far as they have been needed.
+static FALLBACKS: Mutex<Vec<Fallback>> = Mutex::new(Vec::new());
+
+/// The first fallback face that has `ch`, parsing only that one: the
+/// others are asked from their maps of characters, which are a few
+/// kilobytes of the file where parsing reads all of it (a CJK face is
+/// tens of megabytes, a second and more on a tablet's processor).
 fn fallback_for(ch: char) -> Option<Arc<Font>> {
     fallback_from(fallback_candidates(), &FALLBACKS, ch)
 }
 
-fn fallback_from(
-    candidates: &[&str],
-    chain: &Mutex<Vec<Option<Arc<Font>>>>,
-    ch: char,
-) -> Option<Arc<Font>> {
+fn fallback_from(candidates: &[&str], chain: &Mutex<Vec<Fallback>>, ch: char) -> Option<Arc<Font>> {
     let mut chain = chain.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(face) = chain.iter().flatten().find(|f| f.has_glyph(ch)) {
-        return Some(face.clone());
-    }
-    while chain.len() < candidates.len() {
-        // The shared parse: a fallback may be the very file the UI's own
-        // face came from (a symbol no face has ends up asking them all),
-        // and that must not parse it a second time.
-        let face = shared_face(candidates[chain.len()]).ok();
-        let found = face.as_ref().is_some_and(|f| f.has_glyph(ch));
-        chain.push(face.clone());
-        if found {
-            return face;
+    for (i, path) in candidates.iter().enumerate() {
+        if chain.len() <= i {
+            chain.push(character_map(path).map_or(Fallback::Missing, Fallback::Mapped));
+        }
+        match &chain[i] {
+            Fallback::Parsed(face) if face.has_glyph(ch) => return Some(face.clone()),
+            Fallback::Mapped(map) if maps(map, ch) => {
+                // The shared parse: a fallback may be the very file the
+                // UI's own face came from (a symbol no face has ends up
+                // asking them all), and that must not parse it a second time.
+                match shared_face(path) {
+                    Ok(face) => {
+                        chain[i] = Fallback::Parsed(face.clone());
+                        if face.has_glyph(ch) {
+                            return Some(face);
+                        }
+                    }
+                    Err(_) => chain[i] = Fallback::Missing,
+                }
+            }
+            _ => {}
         }
     }
     None
+}
+
+/// The character map (`cmap`) of the first face in the font file at `path`,
+/// read without the rest of the file; `None` where there is none to read.
+fn character_map(path: &str) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use rustybuzz::ttf_parser::{RawFace, Tag};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    // The tables' directory is at the start (after a collection's list of
+    // faces, which is short).
+    let mut head = vec![0u8; 64 * 1024];
+    let read = file.read(&mut head).ok()?;
+    head.truncate(read);
+    let raw = RawFace::parse(&head, 0).ok()?;
+    let cmap = Tag::from_bytes(b"cmap");
+    let record = raw.table_records.into_iter().find(|record| record.tag == cmap)?;
+    let mut map = vec![0u8; record.length as usize];
+    file.seek(SeekFrom::Start(u64::from(record.offset))).ok()?;
+    file.read_exact(&mut map).ok()?;
+    Some(map)
+}
+
+/// The whole face in `path`, of which a font is the common part, where it
+/// has `ch`: parsed only then, its map of characters asked first (a symbol
+/// it does not have either goes on to the fallbacks without it).
+fn whole_with(path: &str, ch: char) -> Option<Arc<Font>> {
+    static MAPS: Mutex<Vec<(String, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let has = {
+        let mut known = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.iter().any(|(file, _)| file == path) {
+            known.push((path.to_string(), character_map(path)));
+        }
+        let (_, map) = known.iter().find(|(file, _)| file == path)?;
+        // No map to read: the parse is what tells.
+        map.as_ref().is_none_or(|map| maps(map, ch))
+    };
+    if !has {
+        return None;
+    }
+    shared_face(path).ok().filter(|face| face.has_glyph(ch))
+}
+
+/// Whether the character map `map` (see [`character_map`]) has `ch`.
+fn maps(map: &[u8], ch: char) -> bool {
+    let Some(table) = rustybuzz::ttf_parser::cmap::Table::parse(map) else {
+        return false;
+    };
+    table
+        .subtables
+        .into_iter()
+        .any(|subtable| subtable.is_unicode() && subtable.glyph_index(u32::from(ch)).is_some())
 }
 
 /// The file of the first fallback face that has `ch`.
@@ -664,7 +729,7 @@ fn fallback_path_for(ch: char) -> Option<&'static str> {
     let chain = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
     chain
         .iter()
-        .position(|f| f.as_ref().is_some_and(|f| Arc::ptr_eq(f, &face)))
+        .position(|f| matches!(f, Fallback::Parsed(f) if Arc::ptr_eq(f, &face)))
         .map(|i| candidates[i])
 }
 
@@ -1248,6 +1313,31 @@ mod tests {
         // Nowhere: the rest is tried, once.
         assert!(fallback_from(&candidates, &chain, '\u{10FFFD}').is_none());
         assert_eq!(chain.lock().unwrap().len(), 3);
+    }
+
+    /// A fallback without the character asked for is not parsed: its map
+    /// of characters says so, and the face that has it is the one read.
+    #[test]
+    fn a_fallback_without_the_character_is_not_parsed() {
+        let mono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+        let sans = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if !std::path::Path::new(mono).exists() || !std::path::Path::new(sans).exists() {
+            eprintln!("skipped: DejaVu is not installed");
+            return;
+        }
+        // In DejaVu Sans, not in its monospaced face: a dingbat.
+        let ch = ('\u{2700}'..='\u{27BF}')
+            .find(|&c| {
+                let map = |p| character_map(p).is_some_and(|m| maps(&m, c));
+                map(sans) && !map(mono)
+            })
+            .expect("a character only DejaVu Sans has");
+        let candidates = [mono, sans];
+        let chain = Mutex::new(Vec::new());
+        assert!(fallback_from(&candidates, &chain, ch).is_some());
+        let chain = chain.lock().unwrap();
+        assert!(matches!(chain[0], Fallback::Mapped(_)), "the face without it was parsed");
+        assert!(matches!(chain[1], Fallback::Parsed(_)));
     }
 
     #[test]
