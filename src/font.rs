@@ -163,6 +163,24 @@ impl FontRes {
         // The primary face wins whenever it can draw the character at all;
         // only a genuine miss consults the chain, and a miss everywhere falls
         // back to the primary's `.notdef` so something visible is drawn.
+        // A character that draws nothing (a variation selector, a joiner)
+        // and the face does not have: nothing, and no room, rather than a
+        // search of the other faces, which read a whole one for it.
+        if is_invisible(ch) && !self.face.has_glyph(ch) {
+            let glyph = Glyph {
+                mask: Mask {
+                    data: Vec::new(),
+                    w: 0,
+                    h: 0,
+                },
+                left: 0.0,
+                top: 0.0,
+                advance: 0.0,
+            };
+            self.cache.insert(ch, glyph);
+            return;
+        }
+
         let fallback;
         let source: &Font = if self.face.has_glyph(ch) {
             &self.face
@@ -639,6 +657,8 @@ static FALLBACKS: Mutex<Vec<Fallback>> = Mutex::new(Vec::new());
 /// kilobytes of the file where parsing reads all of it (a CJK face is
 /// tens of megabytes, a second and more on a tablet's processor).
 fn fallback_for(ch: char) -> Option<Arc<Font>> {
+    #[cfg(test)]
+    LOOKED_FURTHER.with(|n| n.set(n.get() + 1));
     fallback_from(fallback_files(), &FALLBACKS, ch)
 }
 
@@ -714,6 +734,8 @@ fn character_map(path: &str) -> Option<Vec<u8>> {
 /// has `ch`: parsed only then, its map of characters asked first (a symbol
 /// it does not have either goes on to the fallbacks without it).
 fn whole_with(path: &str, ch: char) -> Option<Arc<Font>> {
+    #[cfg(test)]
+    LOOKED_FURTHER.with(|n| n.set(n.get() + 1));
     static MAPS: Mutex<Vec<(String, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
     let has = {
         let mut known = MAPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,6 +750,13 @@ fn whole_with(path: &str, ch: char) -> Option<Arc<Font>> {
         return None;
     }
     parsed_for(path, ch).ok().filter(|face| face.has_glyph(ch))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many characters were looked for past the face itself, on this
+    /// thread.
+    static LOOKED_FURTHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`shared_face`], for a whole face or a fallback read because `ch` was
@@ -833,10 +862,15 @@ fn needs_shaping(ch: char) -> bool {
     )
 }
 
-/// Characters drawn as nothing that steer shaping (joiners, direction
-/// marks and isolates, the byte order mark).
+/// Characters drawn as nothing: those that steer shaping (joiners,
+/// direction marks and isolates, the byte order mark) and variation
+/// selectors (`◀︎` is `◀` and U+FE0E, "as text"). Never looked for in
+/// another face: one was read whole for U+FE0E alone.
 fn is_invisible(ch: char) -> bool {
-    matches!(ch as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
+    matches!(
+        ch as u32,
+        0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+    )
 }
 
 /// Drop a line's trailing spaces, which are layout artefacts rather than text.
@@ -1271,6 +1305,31 @@ mod tests {
         let huge = FontRes::from_file(&path, 300.0).unwrap();
         assert!(huge.whole.is_none());
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn a_character_that_draws_nothing_takes_no_room_and_no_other_face() {
+        // A face without the marks, as a font's common part is.
+        let Some(mut font) = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+        .iter()
+        .filter_map(|path| FontRes::from_file(path, 16.0).ok())
+        .find(|font| !font.face.has_glyph('\u{FE0E}') && !font.face.has_glyph('\u{200D}'))
+        else {
+            eprintln!("skipped: no face without the marks");
+            return;
+        };
+        let mut laid = Vec::new();
+        let plain = font.layout_into("ab", &mut laid);
+        let before = LOOKED_FURTHER.with(|n| n.get());
+        // Drawn as it is, and shaped (a joiner asks for shaping).
+        let marked = font.layout_into("a\u{FE0E}b", &mut laid);
+        let shaped = font.layout_into("a\u{200D}b\u{FE0E}", &mut laid);
+        assert_eq!(plain, marked);
+        assert!((plain - shaped).abs() < 0.5, "{plain} {shaped}");
+        assert_eq!(LOOKED_FURTHER.with(|n| n.get()), before, "an invisible character was looked for in other faces");
     }
 
     #[test]
