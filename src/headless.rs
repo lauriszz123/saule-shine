@@ -321,6 +321,16 @@ fn headless_set_insets(top: f64, right: f64, bottom: f64, left: f64) -> Result<(
     Ok(())
 }
 
+/// `Headless.setTouch(touching)` — whether the pointer is a finger, as
+/// `Mouse.isTouch` reports it: a tablet's or phone's touchscreen, where
+/// what is pressed is not hovered. A mouse, as a computer has, until set.
+#[saule_export(class = "Headless", name = "setTouch")]
+fn headless_set_touch(touching: bool) -> Result<(), String> {
+    headless_only("setTouch")?;
+    crate::pointer::set_touching(touching);
+    Ok(())
+}
+
 /// `Headless.advance(seconds)` — move the clock `Timer.getTime` reads on.
 #[saule_export(class = "Headless", name = "advance")]
 fn headless_advance(seconds: f64) -> Result<(), String> {
