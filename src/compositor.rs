@@ -275,6 +275,9 @@ struct Win {
     /// The parts of the window that are glass (`setGlass`): x, y, w, h in
     /// its pixels. Its frames keep their alpha while there are any.
     glass: Vec<[i64; 4]>,
+    /// Whether the pointer was last told to the app as a finger
+    /// (`tell_touch`); `None` before it was told at all.
+    told_touch: Option<bool>,
 }
 
 struct Server {
@@ -497,6 +500,7 @@ impl Handler for Apps {
                             shared: None,
                             shared_size: (0, 0),
                             glass: Vec::new(),
+                            told_touch: None,
                         },
                     );
                     s.happened.push(Happened::Opened(id, title, w, h, resizable));
@@ -1023,7 +1027,35 @@ fn compositor_send_text(id: i64, text: String) -> Result<(), String> {
 /// `(x, y)` in the window's own coordinates.
 #[saule_export(class = "Compositor", name = "sendPointer")]
 fn compositor_send_pointer(id: i64, x: f64, y: f64) -> Result<(), String> {
+    tell_touch(id)?;
     tell(id, "pointer", vec![Wire::Float(x), Wire::Float(y)])
+}
+
+/// Tell the app whether the pointer is a finger, before what it does: a
+/// finger hovers nothing (`Mouse.isTouch`). Before every move too, not
+/// only a press: an app that has just opened, or not been pressed in yet,
+/// would take a finger's first move for a mouse's and light what is under
+/// it. Said only when it changes.
+fn tell_touch(id: i64) -> Result<(), String> {
+    let touching = crate::pointer::touching();
+    let changed = with_server(|s| {
+        let Some(win) = s.windows.get_mut(&id) else {
+            return Ok(false);
+        };
+        let changed = touch_to_tell(win.told_touch, touching);
+        win.told_touch = Some(touching);
+        Ok(changed)
+    })?;
+    if changed {
+        tell(id, "touch", vec![Wire::Bool(touching)])?;
+    }
+    Ok(())
+}
+
+/// Whether the app is to be told the pointer is a finger, or is not, as
+/// it now is: the first time, and when it changes.
+fn touch_to_tell(told: Option<bool>, touching: bool) -> bool {
+    told != Some(touching)
 }
 
 /// `Compositor.sendLeave(id)` — the pointer has left the window.
@@ -1038,7 +1070,7 @@ fn compositor_send_leave(id: i64) -> Result<(), String> {
 fn compositor_send_button(id: i64, button: i64, down: bool) -> Result<(), String> {
     // Whether a finger pressed it, first: an app scrolls by a finger's
     // drag (`Mouse.isTouch`). An app from before this ignores it.
-    tell(id, "touch", vec![Wire::Bool(crate::pointer::touching())])?;
+    tell_touch(id)?;
     tell(id, "button", vec![Wire::Int(button), Wire::Bool(down)])
 }
 
@@ -1070,4 +1102,22 @@ fn compositor_send_focus(id: i64, focused: bool) -> Result<(), String> {
 #[saule_export(class = "Compositor", name = "requestClose")]
 fn compositor_request_close(id: i64) -> Result<(), String> {
     tell(id, "close", Vec::new())
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::touch_to_tell;
+
+    #[test]
+    fn an_app_is_told_a_finger_points_before_its_first_move_and_on_each_change() {
+        // Never told: told, finger or mouse.
+        assert!(touch_to_tell(None, true));
+        assert!(touch_to_tell(None, false));
+        // Told already, and still so: not again, on every move.
+        assert!(!touch_to_tell(Some(true), true));
+        assert!(!touch_to_tell(Some(false), false));
+        // A mouse after a finger, or a finger after a mouse.
+        assert!(touch_to_tell(Some(true), false));
+        assert!(touch_to_tell(Some(false), true));
+    }
 }
