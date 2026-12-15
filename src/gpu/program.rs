@@ -446,6 +446,10 @@ pub(crate) struct ShapeProgram {
     pub(crate) stop_colour: Option<glow::UniformLocation>,
     pub(crate) stop_at: Option<glow::UniformLocation>,
     pub(crate) stop_scale: Option<glow::UniformLocation>,
+    pub(crate) edges: Option<glow::UniformLocation>,
+    pub(crate) edge_count: Option<glow::UniformLocation>,
+    pub(crate) edge_origin: Option<glow::UniformLocation>,
+    pub(crate) edge_clip: Option<glow::UniformLocation>,
 }
 
 /// Which shape shader a fill needs (see [`link_variant`]).
@@ -462,10 +466,13 @@ pub(crate) struct ShapeKey {
     pub(crate) round: u8,
     /// 0 a flat colour, 1 a linear gradient, 2 a radial one.
     pub(crate) gradient: u8,
+    /// Coverage of any outline, worked out from its edges at each pixel
+    /// as the CPU's filler works it out (`raster::fill_paths_with`).
+    pub(crate) edges: bool,
 }
 
 impl ShapeProgram {
-    pub(crate) unsafe fn new(gl: &glow::Context, es: bool, key: ShapeKey) -> Result<ShapeProgram, String> {
+    pub(crate) unsafe fn new(gl: &glow::Context, es: bool, key: ShapeKey, most_edges: usize) -> Result<ShapeProgram, String> {
         // The square becomes the box of pixels to fill (`area`).
         let vertex = "
             attribute vec2 corner;
@@ -515,8 +522,100 @@ impl ShapeProgram {
             }
             #endif
 
+            #ifdef EDGES
+            // The outline's edges, from the pixel `edgeOrigin` (so that their
+            // numbers stay small): each its x at its top, its top, how far
+            // across it goes a pixel down, and its height, less than 0 for
+            // one that goes up (which takes one off the winding count, as the
+            // CPU's `raster::prepare_scan` has it). `edgeClip`: the scissor's
+            // left and right, which may cut a pixel.
+            uniform vec4 edges[MOST_EDGES];
+            uniform int edgeCount;
+            uniform vec2 edgeOrigin;
+            uniform vec2 edgeClip;
+
+            // How much of the pixel's row from `lo` to `hi` is inside along
+            // the sub-row `sy`: as `raster::scan_rows` has it, the stretches
+            // where the winding count is not 0. The crossings within the
+            // pixel are kept in order, four at most, in `xs` and `ws`; more
+            // than four in one pixel (a knot of edges) is reckoned by the
+            // count summed across, which is the same where none overlap.
+            float along(float sy, float lo, float hi) {
+                float left = 0.0;
+                float summed = 0.0;
+                vec4 xs = vec4(1e9);
+                vec4 ws = vec4(0.0);
+                float n = 0.0;
+                for (int i = 0; i < MOST_EDGES; i++) {
+                    if (i >= edgeCount) {
+                        break;
+                    }
+                    vec4 e = edges[i];
+                    float down = abs(e.w);
+                    if (sy < e.y || sy >= e.y + down) {
+                        continue;
+                    }
+                    float w = sign(e.w);
+                    float cx = e.x + (sy - e.y) * e.z;
+                    if (cx <= lo) {
+                        left += w;
+                    } else if (cx < hi) {
+                        summed += w * (hi - cx);
+                        n += 1.0;
+                        if (cx < xs.w) {
+                            if (cx < xs.z) {
+                                xs.w = xs.z; ws.w = ws.z;
+                                if (cx < xs.y) {
+                                    xs.z = xs.y; ws.z = ws.y;
+                                    if (cx < xs.x) {
+                                        xs.y = xs.x; ws.y = ws.x;
+                                        xs.x = cx; ws.x = w;
+                                    } else {
+                                        xs.y = cx; ws.y = w;
+                                    }
+                                } else {
+                                    xs.z = cx; ws.z = w;
+                                }
+                            } else {
+                                xs.w = cx; ws.w = w;
+                            }
+                        }
+                    }
+                }
+                if (n > 4.0) {
+                    return clamp(abs(left * (hi - lo) + summed), 0.0, hi - lo);
+                }
+                float count = left;
+                float at = lo;
+                float inside = 0.0;
+                vec4 to = min(xs, vec4(hi));
+                if (count != 0.0) { inside += to.x - at; }
+                count += ws.x; at = to.x;
+                if (count != 0.0) { inside += to.y - at; }
+                count += ws.y; at = to.y;
+                if (count != 0.0) { inside += to.z - at; }
+                count += ws.z; at = to.z;
+                if (count != 0.0) { inside += to.w - at; }
+                count += ws.w; at = to.w;
+                if (count != 0.0) { inside += hi - at; }
+                return inside;
+            }
+            #endif
+
             float coverage(vec2 pixel) {
-            #if defined(ROUND)
+            #if defined(EDGES)
+                vec2 at = pixel - edgeOrigin;
+                float lo = max(at.x, edgeClip.x);
+                float hi = min(at.x + 1.0, edgeClip.y);
+                if (hi <= lo) {
+                    return 0.0;
+                }
+                float inside = 0.0;
+                for (int s = 0; s < 4; s++) {
+                    inside += along(at.y + (float(s) + 0.5) / 4.0, lo, hi);
+                }
+                return inside / 4.0;
+            #elif defined(ROUND)
                 vec4 dy = abs(pixel.y + roundRows);
                 float a = abs(pixel.x + roundAcross.x);
                 vec4 c = across(dy, a - 0.5, a + 0.5, roundOuter, roundAcross.y);
@@ -592,8 +691,19 @@ impl ShapeProgram {
                 shineColour = vec4(source.rgb * sa, sa);
             #endif
             }";
-        let mut defines = format!("#define MODE {}\n#define GRADIENT {}\n", key.mode, key.gradient);
-        for (on, name) in [(key.from_mask, "FROM_MASK"), (key.hard, "HARD"), (key.round > 0, "ROUND"), (key.round == 2, "ROUND_LINE")] {
+        let mut defines = format!(
+            "#define MODE {}\n#define GRADIENT {}\n#define MOST_EDGES {}\n",
+            key.mode,
+            key.gradient,
+            most_edges.max(1)
+        );
+        for (on, name) in [
+            (key.from_mask, "FROM_MASK"),
+            (key.hard, "HARD"),
+            (key.round > 0, "ROUND"),
+            (key.round == 2, "ROUND_LINE"),
+            (key.edges, "EDGES"),
+        ] {
             if on {
                 defines.push_str(&format!("#define {name}\n"));
             }
@@ -619,6 +729,10 @@ impl ShapeProgram {
                 stop_colour: uniform(gl, program, "stopColour"),
                 stop_at: uniform(gl, program, "stopAt"),
                 stop_scale: uniform(gl, program, "stopScale"),
+                edges: uniform(gl, program, "edges"),
+                edge_count: uniform(gl, program, "edgeCount"),
+                edge_origin: uniform(gl, program, "edgeOrigin"),
+                edge_clip: uniform(gl, program, "edgeClip"),
                 program,
             })
         }

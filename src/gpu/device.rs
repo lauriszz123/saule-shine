@@ -81,6 +81,11 @@ pub(crate) struct Device {
     /// for as it is drawn, the same work always finishes, so it is the
     /// driver's, not the drawing's. No other driver needs it.
     pub(crate) wait_on_fills: bool,
+    /// The most edges an outline can have for the GPU to cover it from
+    /// them (see `ShapeKey::edges`): one uniform each, as many as the chip
+    /// has less those the rest of the shader takes, a thousand at most.
+    /// At least 176 on any OpenGL ES 3 chip; 0 where it has too few.
+    pub(crate) most_edges: usize,
 }
 
 /// The plainest variant of each shader: an image as it is, a rectangle in
@@ -90,7 +95,7 @@ const PLAIN_BATCH: BatchKey = BatchKey { mode: 0, hard: false, pictures: false }
 
 const PLAIN_BLIT: BlitKey =
     BlitKey { mode: 0, check_inside: false, rounded: false, nearest: false, opaque: false, simple: false };
-const PLAIN_SHAPE: ShapeKey = ShapeKey { mode: 0, from_mask: false, hard: false, round: 0, gradient: 0 };
+const PLAIN_SHAPE: ShapeKey = ShapeKey { mode: 0, from_mask: false, hard: false, round: 0, gradient: 0, edges: false };
 const PLAIN_GLYPH: TextKey = TextKey { mode: 0, sampling: GlyphSampling::Exact };
 
 impl Device {
@@ -360,7 +365,7 @@ impl Device {
     /// The shape shader for `key`, likewise.
     pub(crate) fn shape_program(&self, key: ShapeKey) -> Option<std::rc::Rc<ShapeProgram>> {
         // SAFETY: as above.
-        self.shape_programs.get(key, || unsafe { ShapeProgram::new(&self.gl, self.es, key) })
+        self.shape_programs.get(key, || unsafe { ShapeProgram::new(&self.gl, self.es, key, self.most_edges) })
     }
 
     /// The glyph shader for `key`, likewise.
@@ -400,7 +405,7 @@ impl Device {
             // rest are made as draws need them.
             let present = PresentProgram::new(&gl, es);
             let blit = BlitProgram::new(&gl, es, PLAIN_BLIT);
-            let shape = ShapeProgram::new(&gl, es, PLAIN_SHAPE);
+            let shape = ShapeProgram::new(&gl, es, PLAIN_SHAPE, 1);
             let glyph = GlyphProgram::new(&gl, es, PLAIN_GLYPH);
             let fill_batch = FillBatchProgram::new(&gl, es, PLAIN_BATCH);
             let failed: Vec<String> = [
@@ -459,6 +464,12 @@ impl Device {
                 gl.get_parameter_string(glow::RENDERER)
             );
             let wait_on_fills = description.contains("D3D12");
+            let vectors = if es {
+                gl.get_parameter_i32(glow::MAX_FRAGMENT_UNIFORM_VECTORS)
+            } else {
+                gl.get_parameter_i32(glow::MAX_FRAGMENT_UNIFORM_COMPONENTS) / 4
+            };
+            let most_edges = (vectors - 48).clamp(0, 1024) as usize;
             Ok(Device {
                 gl,
                 present,
@@ -484,6 +495,7 @@ impl Device {
                 display,
                 description,
                 wait_on_fills,
+                most_edges,
             })
         }
     }

@@ -36,4 +36,7 @@ pub struct Scratch {
     pub(crate) mask: Vec<u8>,
     /// A run of text laid out: each glyph, and where its mask goes.
     pub(crate) placed: Vec<(char, crate::geom::Transform)>,
+    /// An outline's edges on their way to the GPU, which covers it from
+    /// them (`Renderer::gpu_fill_edges`).
+    pub(crate) edges: Vec<[f32; 4]>,
 }

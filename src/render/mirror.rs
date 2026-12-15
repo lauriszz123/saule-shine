@@ -66,7 +66,18 @@ pub(crate) struct GpuState {
     pub(crate) screen: Mirror,
     /// By canvas slot; a slot with no entry has never been on the GPU.
     pub(crate) canvases: HashMap<usize, Mirror>,
+    /// Outlines covered by the GPU from their edges once (see
+    /// `gpu_fill_kept`): one drawn again is kept in the shape atlas.
+    pub(crate) seen: std::collections::HashSet<u64>,
 }
+
+/// The most outlines `GpuState::seen` holds before it starts again.
+const MOST_SEEN: usize = 4096;
+
+/// The most work the GPU is given for one outline covered from its edges:
+/// its pixels times its edges. On Intel's Bay Trail a million of these
+/// take about a millisecond; past this the CPU's filler is the quicker.
+const EDGE_WORK: usize = 2_000_000;
 
 /// A surface by where it lives in the renderer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +107,7 @@ impl Renderer {
                 dev,
                 screen: Mirror::default(),
                 canvases: HashMap::new(),
+                seen: Default::default(),
             });
         }
     }
@@ -107,6 +119,7 @@ impl Renderer {
             dev,
             screen: Mirror::default(),
             canvases: HashMap::new(),
+            seen: Default::default(),
         });
     }
 
@@ -487,6 +500,14 @@ impl Renderer {
             return done;
         }
 
+        // Not to be kept (cut by the scissor through pixels): covered by
+        // the GPU from its edges, where it has few enough.
+        if rect.is_none()
+            && let Some(done) = self.gpu_fill_edges(paint, clip, target)
+        {
+            return done;
+        }
+
         // What to fill, and how its coverage is found.
         let mut mask = std::mem::take(&mut self.scratch.mask);
         let cover = match rect {
@@ -653,6 +674,80 @@ impl Renderer {
         true
     }
 
+    /// Fill the outline in `scratch.paths` with `paint`, its coverage worked
+    /// out by the GPU from its edges as the CPU's filler works it out
+    /// (`raster::fill_paths_with`), with nothing covered on the CPU. `None`
+    /// for one it does not take: too many edges, too much work for its
+    /// size (see [`EDGE_WORK`]), or a chip that cannot run the shader.
+    fn gpu_fill_edges(&mut self, paint: &Paint, clip: Rect, target: Which) -> Option<bool> {
+        let (w, h) = self.target_size();
+        let paths = self.scratch.paths.paths();
+
+        // Its box and how many edges a scanline crosses, as `prepare_scan`
+        // finds them.
+        let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+        let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut count = 0usize;
+        for path in paths {
+            for ((ax, ay), (_, by)) in edges_of(path) {
+                (x0, x1, y0, y1) = (x0.min(ax), x1.max(ax), y0.min(ay), y1.max(ay));
+                if ay != by {
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return Some(true);
+        }
+        let (px0, py0, px1, py1) = Rect { x0, y0, x1, y1 }.intersect(&clip).pixel_bounds(w, h);
+        if px1 <= px0 || py1 <= py0 {
+            return Some(true);
+        }
+        let most = self.gpu.as_ref().map_or(0, |gpu| gpu.dev.most_edges);
+        if count > most || (px1 - px0) * (py1 - py0) * count > EDGE_WORK {
+            return None;
+        }
+
+        // Each from the box's corner, so that the GPU's numbers stay small.
+        let (ox, oy) = (px0 as f64, py0 as f64);
+        let mut edges = std::mem::take(&mut self.scratch.edges);
+        edges.clear();
+        for path in paths {
+            for ((ax, ay), (bx, by)) in edges_of(path) {
+                if ay == by {
+                    continue;
+                }
+                let across = (bx - ax) / (by - ay);
+                // From its top; its height less than 0 for one going up.
+                let (tx, ty, height) = if ay < by { (ax, ay, by - ay) } else { (bx, by, by - ay) };
+                edges.push([(tx - ox) as f32, (ty - oy) as f32, across as f32, height as f32]);
+            }
+        }
+
+        let drawn = self.sync_gpu(target, false).is_ok()
+            && self.texture(target).is_some_and(|texture| {
+                let fill = gpu::Fill {
+                    colour: paint.color,
+                    gradient: paint.gradient,
+                    antialias: paint.antialias,
+                    blend: paint.blend,
+                    area: gpu::Clip { x0: px0, y0: py0, x1: px1, y1: py1 },
+                };
+                let cover = gpu::Cover::Edges {
+                    edges: &edges,
+                    origin: (ox as f32, oy as f32),
+                    clip: ((clip.x0 - ox) as f32, (clip.x1 - ox) as f32),
+                };
+                gpu::fill(texture, &fill, cover)
+            });
+        self.scratch.edges = edges;
+        if !drawn {
+            return None;
+        }
+        self.touched_gpu(target);
+        Some(true)
+    }
+
     /// Fill the scratch paths from the shape atlas, keeping their coverage
     /// there first if it isn't yet: `None` for a shape that can't be kept
     /// (cut by a scissor that isn't on whole pixels, or too large for the
@@ -783,6 +878,33 @@ impl Renderer {
         let keep_whole = fits && (whole || shows * 16 >= bw * bh);
 
         let dev = Rc::clone(&self.gpu.as_ref()?.dev);
+
+        // Not in the atlas, and not seen before: a shape that moves by parts
+        // of a pixel, grows or turns (an icon zooming, a graph's line, a
+        // spinner) is a new one every frame, so the GPU covers it from its
+        // edges instead of the CPU working it out to keep. One seen again
+        // is kept.
+        let piece_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (outline, piece).hash(&mut hasher);
+            (hasher.finish(), '\u{2}')
+        };
+        let wanted = if keep_whole { whole_key } else { piece_key };
+        if gpu::kept_shape(&dev, whole_key).is_none() && gpu::kept_shape(&dev, wanted).is_none() {
+            let gpu = self.gpu.as_mut()?;
+            let first = !gpu.seen.contains(&outline);
+            if first {
+                if gpu.seen.len() >= MOST_SEEN {
+                    gpu.seen.clear();
+                }
+                gpu.seen.insert(outline);
+                if let Some(done) = self.gpu_fill_edges(paint, clip, target) {
+                    return Some(done);
+                }
+            }
+        }
+        let paths = self.scratch.paths.paths();
+
         // Where in the atlas, and the target pixel its first texel is for.
         // For whoever asked for this shape by name (`draw_known`): where
         // its coverage is kept whole, if it is by the end of this.
@@ -800,9 +922,7 @@ impl Renderer {
             let (key, cut) = if keep_whole {
                 (whole_key, (0, 0, bw, bh))
             } else {
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                (outline, piece).hash(&mut hasher);
-                ((hasher.finish(), '\u{2}'), piece)
+                (piece_key, piece)
             };
             let origin = (bx0 as i64 + cut.0 as i64, by0 as i64 + cut.1 as i64);
             match gpu::kept_shape(&dev, key) {
@@ -1387,4 +1507,15 @@ fn inside_span(scale: f64, offset: f64, extent: f64, lo: usize, hi: usize) -> (u
     };
     let last = (first..hi).rev().find(|&p| inside(p)).unwrap_or(first);
     (first, last + 1)
+}
+
+/// An outline's edges as the filler takes them (`raster::prepare_scan`):
+/// none for one of under three points, and none with an end not finite.
+fn edges_of(path: &[crate::geom::Point]) -> impl Iterator<Item = (crate::geom::Point, crate::geom::Point)> + '_ {
+    let n = if path.len() < 3 { 0 } else { path.len() };
+    (0..n).filter_map(move |i| {
+        let (a, b) = (path[i], path[(i + 1) % n]);
+        let finite = a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite();
+        finite.then_some((a, b))
+    })
 }

@@ -368,6 +368,41 @@ const SCENES: &[(&str, Scene)] = &[
         r.set_line_width(1.0);
         r.line(5.0, 5.0, 150.0, 118.0)
     }),
+    ("outlines covered from their edges: a star knotted in a few pixels, a thick line over itself, a gradient, a scissor through pixels", |r| {
+        backdrop(r);
+        // Many edges crossing in a pixel or two: more crossings in one
+        // than the shader keeps in order.
+        let star: Vec<(f64, f64)> = (0..11)
+            .map(|i| {
+                let turn = f64::from(i) * 4.0 * std::f64::consts::PI / 11.0;
+                (30.3 + 25.0 * turn.cos(), 30.7 + 25.0 * turn.sin())
+            })
+            .collect();
+        r.set_color(0.9, 0.3, 0.6, 0.8);
+        r.polygon("fill", &star)?;
+        let tiny: Vec<(f64, f64)> = star.iter().map(|&(x, y)| (70.0 + (x - 30.3) * 0.08, 20.0 + (y - 30.7) * 0.08)).collect();
+        r.polygon("fill", &tiny)?;
+        // A thick line doubling back over itself, round joined: overlaps
+        // wound twice.
+        r.set_color(0.2, 0.5, 0.95, 0.9);
+        r.set_line_width(6.3);
+        r.set_line_join("miter")?;
+        r.polyline(&[(60.2, 100.4), (110.7, 60.1), (75.3, 62.9), (130.1, 108.8), (64.6, 90.2)])?;
+        // Under a gradient, and cut by a scissor through pixels.
+        let stops = [
+            Stop { at: 0.0, color: [0.1, 0.8, 0.3, 1.0] },
+            Stop { at: 1.0, color: [0.9, 0.9, 0.1, 0.6] },
+        ];
+        let across = GradientKind::Linear { x0: 100.0, y0: 0.0, x1: 155.0, y1: 0.0 };
+        r.set_gradient(Gradient::new(across, &stops).unwrap());
+        r.set_scissor(Some((103.4, 12.6, 45.3, 40.2)));
+        r.arc("fill", 125.0, 32.0, 24.6, 0.4, 5.1, "pie")?;
+        r.set_scissor(None);
+        r.clear_gradient();
+        r.set_color(0.1, 0.1, 0.1, 1.0);
+        r.set_line_width(1.3);
+        r.line(3.2, 117.6, 157.1, 64.3)
+    }),
     ("shapes without antialiasing, and points", |r| {
         backdrop(r);
         r.set_line_style("rough")?;
@@ -1065,4 +1100,43 @@ fn a_gradient_rectangle_needs_no_coverage_from_the_cpu() {
     r.rectangle("fill", 0.0, 0.0, 160.0, 120.5, 0.0, 0.0).unwrap();
     assert!(r.screen_texture().is_some(), "not drawn on the GPU");
     assert!(r.scratch.mask.is_empty(), "its coverage went up from the CPU");
+}
+
+/// A shape that is new at every frame (an icon zooming, a graph's line,
+/// a spinner turning) is covered by the GPU from its edges: nothing of
+/// it is worked out on the CPU.
+#[test]
+fn a_shape_new_each_frame_is_covered_by_the_gpu_alone() {
+    let Some(mut r) = on_a_gpu() else {
+        eprintln!("skipped: no GPU");
+        return;
+    };
+    r.set_line_width(2.0);
+    for frame in 0..12 {
+        let at = f64::from(frame) * 0.37;
+        r.line(10.0 + at, 20.0, 120.0, 90.0 - at).unwrap();
+        r.arc("line", 80.0, 60.0, 20.0 + at, 0.0, 1.0 + at, "open").unwrap();
+        r.polygon("fill", &[(5.0 + at, 5.0), (40.0, 9.0 + at), (20.0, 35.0)]).unwrap();
+    }
+    assert!(r.screen_texture().is_some(), "not drawn on the GPU");
+    assert!(r.scratch.mask.is_empty(), "coverage went up from the CPU");
+}
+
+/// A shape drawn again where it was (an icon at rest) is kept in the
+/// shape atlas the second time, and drawn from there after: its edges
+/// are not gone through at every frame.
+#[test]
+fn a_shape_drawn_again_is_kept_and_drawn_from_the_atlas() {
+    let Some(mut r) = on_a_gpu() else {
+        eprintln!("skipped: no GPU");
+        return;
+    };
+    let shape = [(5.3, 5.0), (40.0, 9.6), (20.0, 35.2)];
+    r.polygon("fill", &shape).unwrap();
+    assert!(r.scratch.mask.is_empty(), "covered on the CPU the first time");
+    r.polygon("fill", &shape).unwrap();
+    assert!(!r.scratch.mask.is_empty(), "not kept the second time");
+    r.scratch.mask = Vec::new();
+    r.polygon("fill", &shape).unwrap();
+    assert!(r.scratch.mask.is_empty(), "covered again, not drawn from the atlas");
 }

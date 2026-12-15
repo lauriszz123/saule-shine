@@ -533,6 +533,16 @@ pub(crate) enum Cover<'a> {
     /// A rectangle with rounded corners, its coverage worked out by the
     /// GPU from its measures as the CPU works it out (`raster::fill_round`).
     Round(crate::raster::Round),
+    /// Any outline, its coverage worked out by the GPU from its edges as
+    /// the CPU's filler works it out: `edges` from the pixel `origin`, each
+    /// (x at its top, top, across a pixel down, height, less than 0 going
+    /// up), `Device::most_edges` at most; `clip` the scissor's left and
+    /// right, from `origin` too.
+    Edges {
+        edges: &'a [[f32; 4]],
+        origin: (f32, f32),
+        clip: (f32, f32),
+    },
 }
 
 /// The middle of the first texel of the shape atlas's row of every
@@ -731,14 +741,14 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
                 };
                 return batch::add(dst, fill.blend, &quad);
             }
-            Cover::Mask { .. } | Cover::Round(_) => {}
+            Cover::Mask { .. } | Cover::Round(_) | Cover::Edges { .. } => {}
         }
     }
     let dev = &dst.dev;
     let gl = &dev.gl;
     let Some(p) = dev.shape_program(ShapeKey {
         mode: fill_mode(fill.blend),
-        from_mask: !matches!(cover, Cover::Rect(..) | Cover::Round(_)),
+        from_mask: !matches!(cover, Cover::Rect(..) | Cover::Round(_) | Cover::Edges { .. }),
         hard: !fill.antialias,
         round: match cover {
             Cover::Round(round) if round.line > 0.0 => 2,
@@ -750,6 +760,7 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
             Some(GradientKind::Linear { .. }) => 1,
             Some(GradientKind::Radial { .. }) => 2,
         },
+        edges: matches!(cover, Cover::Edges { .. }),
     }) else {
         return false;
     };
@@ -828,6 +839,13 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
                 gl.uniform_4_f32_slice(p.round_across.as_ref(), &u[1]);
                 gl.uniform_4_f32_slice(p.round_outer.as_ref(), &u[2]);
                 gl.uniform_4_f32_slice(p.round_inner.as_ref(), &u[3]);
+            }
+            Cover::Edges { edges, origin, clip } => {
+                let flat: &[f32] = edges.as_flattened();
+                gl.uniform_4_f32_slice(p.edges.as_ref(), flat);
+                gl.uniform_1_i32(p.edge_count.as_ref(), edges.len() as i32);
+                gl.uniform_2_f32(p.edge_origin.as_ref(), origin.0, origin.1);
+                gl.uniform_2_f32(p.edge_clip.as_ref(), clip.0, clip.1);
             }
             Cover::Kept { origin, corner } => {
                 dev.shapes.borrow_mut().commit(gl);
