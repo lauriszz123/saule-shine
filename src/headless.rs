@@ -64,6 +64,9 @@ thread_local! {
     /// The strips a display server would draw over (`Headless.setInsets`):
     /// top, right, bottom, left.
     static INSETS: Cell<(f64, f64, f64, f64)> = const { Cell::new((0.0, 0.0, 0.0, 0.0)) };
+    /// Whether a display server took the window's top strip, and how far
+    /// its buttons reach in from the left and right (`Headless.setTitleBar`).
+    static TITLE_BAR: Cell<(bool, f64, f64)> = const { Cell::new((false, 0.0, 0.0)) };
     static POINTER: RefCell<Pointer> = RefCell::new(Pointer::default());
     /// When the virtual clock started, and how far it has been moved.
     static CLOCK: Cell<(Option<Instant>, f64)> = const { Cell::new((None, 0.0)) };
@@ -161,6 +164,9 @@ impl Backend for Headless {
     }
     fn insets(&self) -> (f64, f64, f64, f64) {
         INSETS.with(Cell::get)
+    }
+    fn title_bar(&self) -> (bool, f64, f64) {
+        TITLE_BAR.with(Cell::get)
     }
     fn pump(&mut self) {
         if let Some(size) = RESIZE.with(Cell::take) {
@@ -318,6 +324,21 @@ fn headless_set_insets(top: f64, right: f64, bottom: f64, left: f64) -> Result<(
         }
     }
     INSETS.with(|i| i.set((top, right, bottom, left)));
+    Ok(())
+}
+
+/// `Headless.setTitleBar(on, left, right)` — whether a display server
+/// took the window's top strip, as `Window.getTitleBar` reports it, and
+/// how far its buttons reach in from the window's left and right edges:
+/// a tablet's window manager draws the window's title in the app's own
+/// strip. Not taken, as outside a display server, until set.
+#[saule_export(class = "Headless", name = "setTitleBar")]
+fn headless_set_title_bar(on: bool, left: f64, right: f64) -> Result<(), String> {
+    headless_only("setTitleBar")?;
+    if !left.is_finite() || !right.is_finite() || left < 0.0 || right < 0.0 {
+        return Err("Headless.setTitleBar: each reach must be a number from 0 up".into());
+    }
+    TITLE_BAR.with(|t| t.set((on, left, right)));
     Ok(())
 }
 
