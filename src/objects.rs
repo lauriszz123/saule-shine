@@ -553,6 +553,14 @@ fn graphics_new_font(size: f64, path: Option<String>) -> Result<Font, String> {
     Ok(Font { handle, size })
 }
 
+/// `Graphics.isMonospaced(path)` — whether every character of the face in
+/// `path` is as wide as every other, found from the file's tables without
+/// loading it as `newFont` does: quick enough to ask of every font there is.
+#[saule_export(class = "Graphics", name = "isMonospaced")]
+fn graphics_is_monospaced(path: String) -> Result<bool, String> {
+    crate::font::is_monospaced(&path).map_err(|e| format!("Graphics.isMonospaced: {e}"))
+}
+
 /// `Graphics.loadFont(size [, path])` — `newFont`, with `nil` instead of an
 /// error for a face that cannot be loaded.
 #[saule_export(class = "Graphics", name = "loadFont")]

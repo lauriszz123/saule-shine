@@ -575,6 +575,20 @@ fn common_part(path: &str) -> Option<String> {
     part.is_file().then(|| part.to_string_lossy().into_owned())
 }
 
+/// Whether every character of the face in `path` is as wide as every
+/// other ("i" as wide as "M"), as a terminal's text needs: read from the
+/// file's tables alone, none of its outlines, so a program can ask it of
+/// every font there is without parsing them all.
+pub(crate) fn is_monospaced(path: &str) -> Result<bool, String> {
+    let bytes = read_font(path)?;
+    let face = rustybuzz::ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("could not parse font: {e}"))?;
+    let advance = |ch: char| face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id));
+    Ok(match (advance('i'), advance('M')) {
+        (Some(narrow), Some(wide)) => narrow == wide && wide > 0,
+        _ => false,
+    })
+}
+
 fn read_font(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("could not read font `{path}`: {e}"))
 }
@@ -1430,5 +1444,29 @@ mod tests {
         for align in [Align::Left, Align::Center, Align::Right] {
             assert_eq!(align.word_spacing(&line, 80.0, 100.0), 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::is_monospaced;
+
+    /// The system's fonts this is tried on, where they are installed.
+    fn installed(path: &str) -> Option<&str> {
+        std::path::Path::new(path).exists().then_some(path)
+    }
+
+    #[test]
+    fn a_monospaced_face_is_told_from_a_proportional_one() {
+        let (Some(mono), Some(sans)) = (
+            installed("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            installed("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ) else {
+            eprintln!("skipped: DejaVu is not installed");
+            return;
+        };
+        assert_eq!(is_monospaced(mono), Ok(true));
+        assert_eq!(is_monospaced(sans), Ok(false));
+        assert!(is_monospaced("/nowhere/font.ttf").is_err());
     }
 }
