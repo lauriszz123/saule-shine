@@ -63,6 +63,7 @@ const ABS_MT_POSITION_Y: u16 = 0x36;
 /// round two fingers and not the fingers.
 const INPUT_PROP_BUTTONPAD: u16 = 0x02;
 const INPUT_PROP_SEMI_MT: u16 = 0x03;
+const INPUT_PROP_ACCELEROMETER: u16 = 0x06;
 
 const KEY_ENTER: u16 = 28;
 const KEY_A: u16 = 30;
@@ -75,6 +76,9 @@ const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOOL_QUINTTAP: u16 = 0x148;
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_PEN: u16 = 0x140;
+/// A joystick's first button; a gamepad's run on from it to just before
+/// the pen's (`BTN_GAMEPAD` is 0x130, `BTN_SOUTH`).
+const BTN_JOYSTICK: u16 = 0x120;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
@@ -215,8 +219,37 @@ fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; EVENT_SIZE] {
     bytes
 }
 
+/// Not a pointer, a keyboard or a screen, but a game's: a controller
+/// (PlayStation's, Xbox's), whose sticks say where they are as a tablet
+/// does, or its motion sensors. Left to the games that read them: taken
+/// for a touchscreen, a controller plugged in hid the pointer, and its
+/// sticks moved it.
+fn for_games(has_key: impl Fn(u16) -> bool, accelerometer: bool) -> bool {
+    let buttons = (BTN_JOYSTICK..BTN_TOOL_PEN).any(&has_key);
+    let points = has_key(BTN_LEFT) || has_key(BTN_TOUCH);
+    let types = has_key(KEY_A) && has_key(KEY_Z);
+    accelerometer || (buttons && !points && !types)
+}
+
+/// What opening an input device came to.
+enum Opened {
+    Device(Device),
+    /// A game's, not opened (`for_games`).
+    ForGames,
+    Failed,
+}
+
 impl Device {
-    fn open(path: PathBuf) -> Option<Device> {
+    fn open(path: PathBuf) -> Opened {
+        match Device::open_as_ours(path) {
+            Ok(device) => Opened::Device(device),
+            Err(true) => Opened::ForGames,
+            Err(false) => Opened::Failed,
+        }
+    }
+
+    /// The device at `path`; else whether it was passed over as a game's.
+    fn open_as_ours(path: PathBuf) -> Result<Device, bool> {
         // Written to as well, where it may be: a keyboard's lights (`leds`).
         let open = |write: bool| {
             OpenOptions::new()
@@ -225,7 +258,7 @@ impl Device {
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(&path)
         };
-        let file = open(true).or_else(|_| open(false)).ok()?;
+        let file = open(true).or_else(|_| open(false)).map_err(|_| false)?;
         let fd = file.as_raw_fd();
 
         let mut abs_bits = [0u8; 8];
@@ -245,6 +278,9 @@ impl Device {
             libc::ioctl(fd, EVIOCGID, id.as_mut_ptr());
         }
         let has = |bits: &[u8], code: u16| bits[code as usize / 8] & (1 << (code % 8)) != 0;
+        if for_games(|code| has(&key_bits, code), has(&prop_bits, INPUT_PROP_ACCELEROMETER)) {
+            return Err(true);
+        }
 
         let mut pad = None;
         // A screen that only says where each finger is: a virtual
@@ -347,7 +383,7 @@ impl Device {
             name: String::from_utf8_lossy(&name[..length]).trim().to_string(),
         });
 
-        Some(Device {
+        Ok(Device {
             path,
             file,
             pointer,
@@ -374,6 +410,9 @@ impl Device {
 
 pub(super) struct Input {
     devices: Vec<Device>,
+    /// Game controllers passed over (`for_games`), by their node: not
+    /// opened again at each scan while that node is there.
+    for_games: HashSet<(PathBuf, u64)>,
     last_scan: Instant,
     /// When input was last taken in: how long a scroll that is carrying
     /// on has carried on since.
@@ -428,6 +467,7 @@ impl Input {
         let bounds = (bounds.0 as f64, bounds.1 as f64);
         let mut input = Input {
             devices: Vec::new(),
+            for_games: HashSet::new(),
             last_scan: Instant::now(),
             last_pump: Instant::now(),
             bounds,
@@ -471,20 +511,35 @@ impl Input {
             return;
         };
         let open: HashSet<PathBuf> = self.devices.iter().map(|d| d.path.clone()).collect();
+        let mut there = HashSet::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let is_event = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("event"));
-            if is_event
-                && !open.contains(&path)
-                && let Some(device) = Device::open(path)
-            {
-                self.devices.push(device);
-                self.happened += 1;
+            if !is_event || open.contains(&path) {
+                continue;
+            }
+            // A node made anew (unplugged, another device plugged in)
+            // is another inode.
+            let node = (path.clone(), entry.metadata().map(|m| std::os::unix::fs::MetadataExt::ino(&m)).unwrap_or(0));
+            there.insert(node.clone());
+            if self.for_games.contains(&node) {
+                continue;
+            }
+            match Device::open(path) {
+                Opened::Device(device) => {
+                    self.devices.push(device);
+                    self.happened += 1;
+                }
+                Opened::ForGames => {
+                    self.for_games.insert(node);
+                }
+                Opened::Failed => {}
             }
         }
+        self.for_games.retain(|node| there.contains(node));
         // A keyboard plugged in repeats as the others do, and has its
         // lights as the others' are.
         self.repeat_given = 0;
@@ -1135,5 +1190,37 @@ mod finger_tests {
         // No touchscreen at all.
         assert!(!starts_as_finger(&[Kind::Keyboard, Kind::Mouse]));
         assert!(!starts_as_finger(&[]));
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+
+    fn keys(codes: &[u16]) -> impl Fn(u16) -> bool + '_ {
+        move |code| codes.contains(&code)
+    }
+
+    #[test]
+    fn game_controllers_are_left_to_games() {
+        // A DualShock 4 on hid-generic (joystick buttons), on its own
+        // driver (gamepad buttons), an Xbox controller (xpad).
+        assert!(for_games(keys(&[0x120, 0x121, 0x12b]), false));
+        assert!(for_games(keys(&[0x130, 0x131, 0x133, 0x134, 0x13a, 0x13b]), false));
+        // Its motion sensors: no buttons, only where it is turned.
+        assert!(for_games(keys(&[]), true));
+    }
+
+    #[test]
+    fn what_points_or_types_is_not_a_games() {
+        // A mouse, a tablet with a pen, a touchscreen, a keyboard.
+        assert!(!for_games(keys(&[BTN_LEFT, BTN_RIGHT]), false));
+        assert!(!for_games(keys(&[BTN_TOOL_PEN, BTN_TOUCH]), false));
+        assert!(!for_games(keys(&[BTN_TOUCH]), false));
+        assert!(!for_games(keys(&[KEY_A, KEY_Z, KEY_ENTER]), false));
+        // A controller's touchpad says it is one, and points.
+        assert!(!for_games(keys(&[BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER]), false));
+        // A keyboard that also says it has a gamepad's buttons.
+        assert!(!for_games(keys(&[KEY_A, KEY_Z, 0x130]), false));
     }
 }
