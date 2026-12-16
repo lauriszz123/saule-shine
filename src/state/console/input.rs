@@ -239,6 +239,110 @@ enum Opened {
     Failed,
 }
 
+/// How long a controller may lie still and its use still be the one going
+/// on: a game played has its pauses (a cut scene, a menu read).
+const PLAY_PAUSE: Duration = Duration::from_millis(1500);
+/// How far from where a stick or a trigger rested it must be pushed, as a
+/// part of its range, to be in use: a stick at rest wanders a little.
+const PUSHED: f64 = 0.3;
+
+/// A game controller (`for_games`), opened only to be read beside the
+/// games that read it, to know it is in use: never grabbed, so a game
+/// hears all of it as before. Its motion sensors are not opened: a
+/// controller lying on a table says it moves.
+struct Controller {
+    file: File,
+    /// Each axis: its code, where it rested when opened, and how far from
+    /// there is a push.
+    axes: Vec<(u16, i32, i32)>,
+}
+
+impl Controller {
+    fn open(path: &std::path::Path) -> Option<Controller> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let fd = file.as_raw_fd();
+        let mut abs_bits = [0u8; 8];
+        let mut key_bits = [0u8; 96];
+        // Safety: each request writes at most the length encoded in it into
+        // the array passed, which is that long.
+        unsafe {
+            libc::ioctl(fd, eviocgbit(EV_ABS, abs_bits.len()), abs_bits.as_mut_ptr());
+            libc::ioctl(fd, eviocgbit(EV_KEY, key_bits.len()), key_bits.as_mut_ptr());
+        }
+        let has = |bits: &[u8], code: u16| bits[code as usize / 8] & (1 << (code % 8)) != 0;
+        if !(BTN_JOYSTICK..BTN_TOOL_PEN).any(|code| has(&key_bits, code)) {
+            return None;
+        }
+        let axes = (0..ABS_MT_SLOT)
+            .filter(|&code| has(&abs_bits, code))
+            .map(|code| {
+                let mut info = AbsInfo::default();
+                // Safety: writes one `input_absinfo`, which `AbsInfo` mirrors.
+                unsafe { libc::ioctl(fd, eviocgabs(code), &mut info) };
+                (code, info.value, pushed_by(info.minimum, info.maximum))
+            })
+            .collect();
+        Some(Controller { file, axes })
+    }
+
+    /// Read what it said; whether a button was pressed or a stick, a
+    /// trigger or the cross pushed. `None` when it is gone.
+    fn used(&mut self) -> Option<bool> {
+        let mut used = false;
+        let mut buf = [0u8; EVENT_SIZE * 64];
+        loop {
+            match self.file.read(&mut buf) {
+                Ok(0) => return Some(used),
+                Ok(n) => {
+                    for raw in buf[..n].as_chunks::<EVENT_SIZE>().0 {
+                        let kind = u16::from_ne_bytes([raw[16], raw[17]]);
+                        let code = u16::from_ne_bytes([raw[18], raw[19]]);
+                        let value = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                        used |= controller_use(&self.axes, kind, code, value);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(used),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// How far from rest an axis from `minimum` to `maximum` is pushed: a
+/// part of its range ([`PUSHED`]), and at least one step (the cross's
+/// axes go from -1 to 1).
+fn pushed_by(minimum: i32, maximum: i32) -> i32 {
+    ((f64::from(maximum) - f64::from(minimum)) * PUSHED).round().max(1.0) as i32
+}
+
+/// Whether one event of a controller's is it in use: a button pressed
+/// (not let go of, nor held and repeated), or an axis pushed far enough
+/// from where it rested.
+fn controller_use(axes: &[(u16, i32, i32)], kind: u16, code: u16, value: i32) -> bool {
+    match kind {
+        EV_KEY => value == 1,
+        EV_ABS => axes
+            .iter()
+            .find(|axis| axis.0 == code)
+            .is_some_and(|&(_, rest, by)| (i64::from(value) - i64::from(rest)).abs() >= i64::from(by)),
+        _ => false,
+    }
+}
+
+/// A controller's use going on, `(first, last)`, after it was used at
+/// `now`: a use after a pause longer than [`PLAY_PAUSE`] is a new one.
+fn play_on(play: Option<(Instant, Instant)>, now: Instant) -> (Instant, Instant) {
+    match play {
+        Some((first, last)) if now.saturating_duration_since(last) <= PLAY_PAUSE => (first, now),
+        _ => (now, now),
+    }
+}
+
 impl Device {
     fn open(path: PathBuf) -> Opened {
         match Device::open_as_ours(path) {
@@ -413,6 +517,10 @@ pub(super) struct Input {
     /// Game controllers passed over (`for_games`), by their node: not
     /// opened again at each scan while that node is there.
     for_games: HashSet<(PathBuf, u64)>,
+    /// Those of them read to know they are in use, and that use: from
+    /// when to when, going on (`play_on`).
+    controllers: Vec<Controller>,
+    play: Option<(Instant, Instant)>,
     last_scan: Instant,
     /// When input was last taken in: how long a scroll that is carrying
     /// on has carried on since.
@@ -468,6 +576,8 @@ impl Input {
         let mut input = Input {
             devices: Vec::new(),
             for_games: HashSet::new(),
+            controllers: Vec::new(),
+            play: None,
             last_scan: Instant::now(),
             last_pump: Instant::now(),
             bounds,
@@ -534,6 +644,9 @@ impl Input {
                     self.happened += 1;
                 }
                 Opened::ForGames => {
+                    if let Some(controller) = Controller::open(&node.0) {
+                        self.controllers.push(controller);
+                    }
                     self.for_games.insert(node);
                 }
                 Opened::Failed => {}
@@ -626,6 +739,7 @@ impl Input {
             self.scan();
         }
         self.give_repeat();
+        self.read_controllers();
         // The loop has looked at the buttons since the last pump.
         self.buttons.next();
         // A tap lets go of its button, having held it at least a frame.
@@ -736,6 +850,46 @@ impl Input {
         }
         if self.wheel != (0.0, 0.0) {
             self.happened += 1;
+        }
+    }
+
+    /// How long a controller has been in use, without a pause longer than
+    /// [`PLAY_PAUSE`], until `now`: none when it is not in use.
+    pub(super) fn played(&self, now: Instant) -> Duration {
+        match self.play {
+            Some((first, last)) if now.saturating_duration_since(last) <= PLAY_PAUSE => {
+                last.saturating_duration_since(first)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Whether a controller is in use, or was a moment ago.
+    pub(super) fn playing(&self, now: Instant) -> bool {
+        self.play.is_some_and(|(_, last)| now.saturating_duration_since(last) <= PLAY_PAUSE)
+    }
+
+    /// The pointer was moved: a controller's use counts from its next.
+    pub(super) fn play_over(&mut self) {
+        self.play = None;
+    }
+
+    /// Read the controllers: whether one is in use.
+    fn read_controllers(&mut self) {
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.controllers.len() {
+            match self.controllers[i].used() {
+                Some(used) => {
+                    if used {
+                        self.play = Some(play_on(self.play, now));
+                    }
+                    i += 1;
+                }
+                None => {
+                    self.controllers.remove(i);
+                }
+            }
         }
     }
 
@@ -1209,6 +1363,36 @@ mod game_tests {
         assert!(for_games(keys(&[0x130, 0x131, 0x133, 0x134, 0x13a, 0x13b]), false));
         // Its motion sensors: no buttons, only where it is turned.
         assert!(for_games(keys(&[]), true));
+    }
+
+    #[test]
+    fn a_controller_is_in_use_when_pressed_or_pushed_from_rest() {
+        // A stick from 0 to 255 resting at 128, a trigger resting at 0,
+        // the cross from -1 to 1.
+        let axes = [(0x00, 128, pushed_by(0, 255)), (0x02, 0, pushed_by(0, 255)), (0x10, 0, pushed_by(-1, 1))];
+        assert!(controller_use(&axes, EV_KEY, 0x130, 1), "a button pressed");
+        assert!(!controller_use(&axes, EV_KEY, 0x130, 0), "let go of");
+        assert!(!controller_use(&axes, EV_KEY, 0x130, 2), "held");
+        assert!(!controller_use(&axes, EV_ABS, 0x00, 140), "a stick wandering at rest");
+        assert!(controller_use(&axes, EV_ABS, 0x00, 230));
+        assert!(controller_use(&axes, EV_ABS, 0x00, 20));
+        assert!(controller_use(&axes, EV_ABS, 0x02, 200), "a trigger pulled");
+        assert!(controller_use(&axes, EV_ABS, 0x10, -1), "the cross");
+        assert!(!controller_use(&axes, EV_ABS, 0x05, 255), "an axis it does not have");
+        assert!(!controller_use(&axes, EV_SYN, 0, 0));
+    }
+
+    #[test]
+    fn a_controller_s_use_goes_on_through_short_pauses() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut play = Some(play_on(None, at(0)));
+        play = Some(play_on(play, at(1000)));
+        play = Some(play_on(play, at(2200)));
+        assert_eq!(play, Some((at(0), at(2200))));
+        // A long pause, and it starts again.
+        play = Some(play_on(play, at(5000)));
+        assert_eq!(play, Some((at(5000), at(5000))));
     }
 
     #[test]

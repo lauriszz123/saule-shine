@@ -9,6 +9,7 @@
 //! has one and drawn into the frames where not ([`cursor`]).
 
 mod cursor;
+mod fade;
 mod fingers;
 mod display;
 mod gpu;
@@ -68,9 +69,14 @@ pub(super) struct Console {
     touch_hidden: bool,
     /// The driver shows the cursor itself.
     hardware_cursor: bool,
-    /// Where the cursor was last shown, and as what: a cursor drawn into the
-    /// frames needs a new frame when either changes.
-    shown: Option<((i32, i32), Cursor)>,
+    /// The pointer put away while a controller is played with (`fade`),
+    /// and how far it is faded, as last shown.
+    played_away: bool,
+    fade: fade::Fade,
+    opacity: f32,
+    /// Where the cursor was last shown, as what, and how faded (in 256ths):
+    /// a cursor drawn into the frames needs a new frame when any changes.
+    shown: Option<((i32, i32), Cursor, u8)>,
     /// When the program was last told the pointer moved, and when it is
     /// next to be, for motion held back (see `rest`).
     motion_told: Instant,
@@ -99,6 +105,9 @@ impl Console {
             // Hidden from the start where only a finger points (`Input::open`).
             touch_hidden: crate::pointer::touching(),
             hardware_cursor: false,
+            played_away: false,
+            fade: fade::Fade::shown(),
+            opacity: 1.0,
             shown: None,
             motion_told: Instant::now(),
             motion_due: None,
@@ -154,9 +163,9 @@ impl Console {
     /// hardware cursor.
     fn upload_cursor(&mut self) {
         let shape = cursor::shape(self.cursor);
-        self.hardware_cursor = self
-            .display
-            .set_cursor_image(&shape.argb(display::CURSOR_SIZE));
+        let mut image = shape.argb(display::CURSOR_SIZE);
+        fade::faded(&mut image, self.opacity);
+        self.hardware_cursor = self.display.set_cursor_image(&image);
         if self.hardware_cursor {
             if self.shows_cursor() {
                 self.move_hardware_cursor();
@@ -177,7 +186,42 @@ impl Console {
     /// The program wants the pointer shown, as a shape and not hidden,
     /// and no finger has it.
     fn shows_cursor(&self) -> bool {
-        self.cursor_visible && self.cursor != Cursor::Hidden && !self.touch_hidden
+        self.cursor_visible && self.cursor != Cursor::Hidden && !self.touch_hidden && self.opacity > 0.0
+    }
+
+    /// Put the pointer away after a controller's been in use a while, and
+    /// back once the mouse or the touchpad moved it; fade it a step.
+    fn play(&mut self, moved: bool) {
+        let now = Instant::now();
+        if moved {
+            self.input.play_over();
+            if self.played_away {
+                self.played_away = false;
+                self.fade.towards(1.0, fade::SHOWING, now);
+            }
+        } else if !self.played_away && self.input.played(now) >= fade::HIDE_AFTER {
+            self.played_away = true;
+            self.fade.towards(0.0, fade::HIDING, now);
+        }
+        let opacity = self.fade.at(now);
+        if opacity == self.opacity {
+            return;
+        }
+        let was = self.shows_cursor();
+        self.opacity = opacity;
+        if self.hardware_cursor && self.cursor_visible && self.cursor != Cursor::Hidden && !self.touch_hidden {
+            if opacity > 0.0 {
+                self.upload_cursor();
+            } else if was {
+                self.display.hide_cursor();
+            }
+        }
+    }
+
+    /// What a cursor drawn into the frames shows now.
+    fn drawn(&self) -> Option<((i32, i32), Cursor, u8)> {
+        (!self.hardware_cursor && self.shows_cursor())
+            .then(|| (self.panel_pointer(), self.cursor, (self.opacity * 255.0).round() as u8))
     }
 
     fn move_hardware_cursor(&mut self) {
@@ -226,18 +270,19 @@ impl Backend for Console {
                 }
             }
         }
-        if self.hardware_cursor && self.shows_cursor() && self.pointer() != before {
+        let moved = self.pointer() != before;
+        self.play(moved);
+        if self.hardware_cursor && self.shows_cursor() && moved {
             self.move_hardware_cursor();
         }
     }
 
     fn present(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         self.pump();
-        let drawn = (!self.hardware_cursor && self.shows_cursor())
-            .then(|| (self.panel_pointer(), self.cursor));
+        let drawn = self.drawn();
         self.display.present(buf, w, h, self.turns, |frame, pitch, sw, sh| {
-            if let Some(((x, y), style)) = drawn {
-                cursor::shape(style).draw(frame, pitch, sw, sh, x, y);
+            if let Some(((x, y), style, opacity)) = drawn {
+                cursor::shape(style).draw_at(frame, pitch, sw, sh, x, y, f32::from(opacity) / 255.0);
             }
         });
         self.shown = drawn;
@@ -284,7 +329,9 @@ impl Backend for Console {
     fn rest(&mut self, timeout: std::time::Duration) -> bool {
         let started = Instant::now();
         loop {
-            if self.input.moving() {
+            let now = Instant::now();
+            // A cursor drawn into the frames fades frame by frame.
+            if self.input.moving() || (!self.hardware_cursor && self.fade.going(now)) {
                 return false;
             }
             let input = self.input.fds();
@@ -296,6 +343,14 @@ impl Backend for Console {
                 .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
                 .collect();
             let mut wait = timeout.saturating_sub(started.elapsed()).min(self.input.next_scan());
+            // The hardware cursor fading, a step each sixtieth of a second;
+            // a controller in use, looked at until it is time the pointer
+            // went.
+            if self.fade.going(now) {
+                wait = wait.min(std::time::Duration::from_millis(16));
+            } else if !self.played_away && self.input.playing(now) {
+                wait = wait.min(std::time::Duration::from_millis(250));
+            }
             // Motion swallowed: the program is told when its turn comes.
             if let Some(due) = self.motion_due {
                 wait = wait.min(due.saturating_duration_since(Instant::now()));
@@ -343,9 +398,7 @@ impl Backend for Console {
     }
 
     fn wants_present(&self) -> bool {
-        let wanted = (!self.hardware_cursor && self.shows_cursor())
-            .then(|| (self.pointer(), self.cursor));
-        wanted != self.shown
+        self.drawn() != self.shown
     }
 
     fn keys_down(&self) -> Vec<Key> {

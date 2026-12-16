@@ -279,14 +279,21 @@ impl Shape {
 
     /// Paint the cursor into a 32-bit frame `pitch` bytes per row and
     /// `w`×`h` pixels, with its hotspot at `(x, y)`.
-    pub(super) fn draw(&self, frame: &mut [u8], pitch: usize, w: usize, h: usize, x: i32, y: i32) {
+    /// At `opacity` over what is there.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_at(&self, frame: &mut [u8], pitch: usize, w: usize, h: usize, x: i32, y: i32, opacity: f32) {
         for (dx, dy, colour) in self.pixels() {
             let (px, py) = (x + dx, y + dy);
             if px < 0 || py < 0 || px as usize >= w || py as usize >= h {
                 continue;
             }
             let at = py as usize * pitch + px as usize * 4;
-            frame[at..at + 4].copy_from_slice(&colour.to_le_bytes());
+            let over = colour.to_le_bytes();
+            for c in 0..3 {
+                let under = f32::from(frame[at + c]);
+                frame[at + c] = (under + (f32::from(over[c]) - under) * opacity).round() as u8;
+            }
+            frame[at + 3] = over[3];
         }
     }
 
@@ -313,7 +320,7 @@ mod tests {
     fn the_hotspot_pixel_is_drawn_at_the_pointer() {
         let (w, h) = (32, 32);
         let mut frame = vec![0xAAu8; w * h * 4];
-        ARROW.draw(&mut frame, w * 4, w, h, 10, 10);
+        ARROW.draw_at(&mut frame, w * 4, w, h, 10, 10, 1.0);
         let at = (10 * w + 10) * 4;
         assert_eq!(&frame[at..at + 4], &OUTLINE.to_le_bytes());
         // Left of the arrow's tip is untouched.
@@ -325,8 +332,8 @@ mod tests {
     fn a_cursor_at_the_edge_is_clipped_not_wrapped() {
         let (w, h) = (8, 8);
         let mut frame = vec![0u8; w * h * 4];
-        ARROW.draw(&mut frame, w * 4, w, h, 6, 6);
-        ARROW.draw(&mut frame, w * 4, w, h, -3, -3);
+        ARROW.draw_at(&mut frame, w * 4, w, h, 6, 6, 1.0);
+        ARROW.draw_at(&mut frame, w * 4, w, h, -3, -3, 1.0);
     }
 
     #[test]
