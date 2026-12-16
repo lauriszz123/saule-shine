@@ -429,6 +429,39 @@ const SCENES: &[(&str, Scene)] = &[
         r.circle("fill", 80.0, 90.0, 28.0, None)?;
         r.rectangle("fill", 120.3, 70.2, 30.0, 40.0, 6.0, 6.0)
     }),
+    ("a list cut by a clip through parts of pixels, faded at both ends", |r| {
+        // A scroll view at 1.25 (saule-linux#67): its clip starts and ends
+        // part way through a pixel, its rows run under it, and a fade from
+        // the colour behind starts on the whole pixel at each end. The row
+        // of pixels the clip cuts is faded as much as it is drawn.
+        backdrop(r);
+        r.set_scissor(Some((10.0, 20.4, 140.0, 79.8)));
+        for i in 0..5 {
+            let y = 14.0 + i as f64 * 18.0;
+            r.set_color(0.35, 0.35, 0.4, 1.0);
+            r.rectangle("fill", 12.0, y, 136.0, 16.0, 0.0, 0.0)?;
+            r.set_color(1.0, 1.0, 1.0, 1.0);
+            r.print("Albanian", 16.0, y + 1.0)?;
+        }
+        let behind = [0.11, 0.11, 0.14];
+        let [cr, cg, cb] = behind;
+        let fade = [
+            Stop { at: 0.0, color: [cr, cg, cb, 1.0] },
+            Stop { at: 1.0, color: [cr, cg, cb, 0.0] },
+        ];
+        r.set_color(1.0, 1.0, 1.0, 1.0);
+        let down = GradientKind::Linear { x0: 0.0, y0: 20.0, x1: 0.0, y1: 50.0 };
+        r.set_gradient(Gradient::new(down, &fade)?);
+        r.rectangle("fill", 10.0, 20.0, 140.0, 30.0, 0.0, 0.0)?;
+        let up = GradientKind::Linear { x0: 0.0, y0: 101.0, x1: 0.0, y1: 71.0 };
+        r.set_gradient(Gradient::new(up, &fade)?);
+        r.rectangle("fill", 10.0, 71.0, 140.0, 30.0, 0.0, 0.0)?;
+        r.clear_gradient();
+        r.set_scissor(None);
+        r.set_color(0.2, 0.2, 0.24, 1.0);
+        r.rectangle("fill", 0.0, 0.0, 160.0, 20.0, 0.0, 0.0)?;
+        r.rectangle("fill", 0.0, 101.0, 160.0, 19.0, 0.0, 0.0)
+    }),
     ("a gradient down a rectangle on parts of pixels, a window's background", |r| {
         backdrop(r);
         let stops = [

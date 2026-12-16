@@ -198,16 +198,36 @@ impl Renderer {
         r
     }
 
+    /// A clip in device pixels, out to every pixel it touches. A clip cuts
+    /// whole pixels, as the GPU's scissor does: one through part of a pixel
+    /// (a scroll view at a scale of 1.25) cut text and images on the whole
+    /// pixel but rectangles part way, so the fade over a list's end left
+    /// the list's last row of pixels at full strength (saule-linux#67).
+    fn device_clip(&self, x: f64, y: f64, w: f64, h: f64) -> Rect {
+        let r = self.device_rect(x, y, w, h);
+        // A hair of rounding error is not a pixel more.
+        let out = |v: f64, f: fn(f64) -> f64| {
+            let near = v.round();
+            if (v - near).abs() < 1e-6 { near } else { f(v) }
+        };
+        Rect {
+            x0: out(r.x0, f64::floor),
+            y0: out(r.y0, f64::floor),
+            x1: out(r.x1, f64::ceil),
+            y1: out(r.y1, f64::ceil),
+        }
+    }
+
     /// `None` disables clipping entirely.
     pub fn set_scissor(&mut self, rect: Option<(f64, f64, f64, f64)>) {
-        let device = rect.map(|(x, y, w, h)| self.device_rect(x, y, w, h));
+        let device = rect.map(|(x, y, w, h)| self.device_clip(x, y, w, h));
         self.st.scissor = device;
     }
 
     /// Narrow the clip to the intersection with an existing one. This is what
     /// makes nested clipping — a scroll view inside a scroll view — compose.
     pub fn intersect_scissor(&mut self, x: f64, y: f64, w: f64, h: f64) {
-        let device = self.device_rect(x, y, w, h);
+        let device = self.device_clip(x, y, w, h);
         self.st.scissor = Some(match self.st.scissor {
             Some(existing) => existing.intersect(&device),
             None => device,
