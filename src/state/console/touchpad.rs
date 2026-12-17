@@ -223,6 +223,31 @@ pub(super) enum Tap {
     Release,
 }
 
+/// Which way three fingers or more swept the pad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Swipe {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Swipe {
+    /// What the window manager hears of it, as a key.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Swipe::Up => "swipeup",
+            Swipe::Down => "swipedown",
+            Swipe::Left => "swipeleft",
+            Swipe::Right => "swiperight",
+        }
+    }
+}
+
+/// How far three fingers go, as a share of the pad's height (or width,
+/// across), to be a swipe.
+const SWIPES: f64 = 0.12;
+
 /// What a report came to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Motion {
@@ -232,6 +257,8 @@ pub(super) struct Motion {
     /// How far two fingers scrolled, as shares of the pad's width and
     /// height.
     pub(super) scroll: (f64, f64),
+    /// Three fingers or more swept the pad, once a touch.
+    pub(super) swipe: Option<Swipe>,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +310,12 @@ pub(super) struct Pad {
     began: Option<f64>,
     /// This touch has had two fingers on it: it scrolls from then on.
     two: bool,
+    /// It has had three or more: it swipes from then on, and how far it
+    /// went, across and down, as shares of the pad; and whether it has
+    /// swiped yet.
+    three: bool,
+    swept: (f64, f64),
+    swiped: bool,
     /// When a tap of one finger last ended, and whether the touch on the
     /// pad now is one that began straight after and holds its button.
     tapped: Option<Instant>,
@@ -318,6 +351,9 @@ impl Pad {
             held: false,
             began: None,
             two: false,
+            three: false,
+            swept: (0.0, 0.0),
+            swiped: false,
             tapped: None,
             dragging: false,
             sure: false,
@@ -379,6 +415,9 @@ impl Pad {
         self.at = None;
         self.began = None;
         self.two = false;
+        self.three = false;
+        self.swept = (0.0, 0.0);
+        self.swiped = false;
         self.sure = false;
         self.unsure = (0.0, 0.0);
         self.scrolled.clear();
@@ -671,7 +710,28 @@ impl Pad {
             (across * faster, down * faster)
         };
         if self.held {
-            return Motion { pointer: pointing(), scroll: (0.0, 0.0) };
+            return Motion { pointer: pointing(), ..Motion::default() };
+        }
+        if fingers >= 3 || self.counted >= 3 {
+            self.three = true;
+            self.dragging = false;
+        }
+        // Three fingers move nothing: once they have gone far enough one
+        // way, that is a swipe.
+        if self.three {
+            self.swept = (self.swept.0 + across, self.swept.1 + dy / shape.height());
+            let (wide, high) = (self.swept.0.abs(), self.swept.1.abs());
+            if self.swiped || wide.max(high) < SWIPES {
+                return Motion::default();
+            }
+            self.swiped = true;
+            let swipe = match (high >= wide, self.swept) {
+                (true, (_, down)) if down < 0.0 => Swipe::Up,
+                (true, _) => Swipe::Down,
+                (false, (across, _)) if across < 0.0 => Swipe::Left,
+                (false, _) => Swipe::Right,
+            };
+            return Motion { swipe: Some(swipe), ..Motion::default() };
         }
         if fingers >= 2 {
             self.two = true;
@@ -682,7 +742,7 @@ impl Pad {
             let scroll = self.railed((across, dy / shape.height()), (across, down));
             self.scrolled.push((at, scroll.0, scroll.1));
             self.scrolled.retain(|(then, _, _)| at - then <= SPEED_OVER * 2.0);
-            return Motion { pointer: (0.0, 0.0), scroll };
+            return Motion { scroll, ..Motion::default() };
         }
         if at - began < SETTLES {
             return Motion::default();
@@ -700,7 +760,7 @@ impl Pad {
             self.sure = true;
             pointer = std::mem::take(&mut self.unsure);
         }
-        Motion { pointer, scroll: (0.0, 0.0) }
+        Motion { pointer, ..Motion::default() }
     }
 }
 
@@ -1324,6 +1384,53 @@ mod tests {
         let moved = report(&mut pad, 1);
         assert_eq!(moved.pointer, (0.0, 0.0));
         assert!(moved.scroll.0 == 0.0 && moved.scroll.1 > 0.06, "{moved:?}");
+    }
+
+    /// Three fingers side by side, moved `dy` a report for `steps`
+    /// reports: what each report came to.
+    fn three_fingers(dx: i32, dy: i32, steps: u32) -> (Pad, Vec<Motion>) {
+        let mut pad = pad(false);
+        pad.touched(true, at(0), false);
+        let place = |pad: &mut Pad, n: i32| {
+            for (slot, x) in [(0, 1000), (1, 1500), (2, 2000)] {
+                finger(pad, slot, slot + 1, x + dx * n, 2000 + dy * n);
+            }
+        };
+        place(&mut pad, 0);
+        let mut said = vec![report(&mut pad, 0)];
+        for n in 1..=steps {
+            place(&mut pad, n as i32);
+            said.push(report(&mut pad, n));
+        }
+        (pad, said)
+    }
+
+    #[test]
+    fn three_fingers_swept_up_swipe_once_and_move_nothing() {
+        // 100 units a report up a pad 3000 high: 0.12 of it in four.
+        let (_, said) = three_fingers(0, -100, 10);
+        let swipes: Vec<Swipe> = said.iter().filter_map(|m| m.swipe).collect();
+        assert_eq!(swipes, vec![Swipe::Up]);
+        assert!(said.iter().all(|m| m.pointer == (0.0, 0.0) && m.scroll == (0.0, 0.0)), "{said:?}");
+    }
+
+    #[test]
+    fn three_fingers_swipe_whichever_way_they_go_further() {
+        let way = |dx: i32, dy: i32| three_fingers(dx, dy, 10).1.iter().find_map(|m| m.swipe);
+        assert_eq!(way(0, 100), Some(Swipe::Down));
+        assert_eq!(way(-150, 20), Some(Swipe::Left));
+        assert_eq!(way(150, -20), Some(Swipe::Right));
+        // Not far enough: nothing.
+        assert_eq!(three_fingers(0, -20, 10).1.iter().find_map(|m| m.swipe), None);
+    }
+
+    #[test]
+    fn a_swipe_is_not_also_a_tap() {
+        let (mut pad, _) = three_fingers(0, -100, 10);
+        for slot in 0..3 {
+            finger(&mut pad, slot, -1, 0, 0);
+        }
+        assert_eq!(pad.touched(false, at(140), false), None);
     }
 
     #[test]

@@ -1101,6 +1101,7 @@ impl Input {
         };
         let moved = pad.report(at);
         let dragging = pad.dragging();
+        let of_controller = d.of_controller;
         let speed = if d.of_controller {
             // Turned off, its fingers are still followed, and move nothing.
             let Some(speed) = crate::pointer::controller_pad() else {
@@ -1116,6 +1117,14 @@ impl Input {
             let (wide, high) = ((x.1 - x.0) as f64, (y.1 - y.0) as f64);
             let reach = bounds.0.min(bounds.1 * wide / high) * speed;
             self.move_by(moved.pointer.0 * reach, moved.pointer.1 * reach);
+        }
+        // Three fingers swept a computer's pad: the window manager's to
+        // hear (Mission Control, as a Mac's), not a controller's.
+        if let Some(swipe) = moved.swipe
+            && !of_controller
+        {
+            crate::keyboard::push_named(swipe.key(), true);
+            crate::keyboard::push_named(swipe.key(), false);
         }
         if moved.scroll != (0.0, 0.0) {
             // As a wheel turns: fingers drawn toward the user are the
