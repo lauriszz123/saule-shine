@@ -60,6 +60,9 @@ enum Happened {
     TitleBar(i64, f64),
     Move(i64),
     TitleAction(i64),
+    OwnFrame(i64, bool),
+    Minimise(i64),
+    Zoom(i64),
     Glass(i64),
     Closed(i64),
 }
@@ -97,6 +100,16 @@ pub enum WindowEventKind {
     /// The app's strip was double-clicked there: what a double-click on a
     /// title bar does is to be done.
     TitleAction,
+    /// The app draws its window's whole frame itself, its title bar and
+    /// its buttons among it (`ownFrame` true), or no longer does: a
+    /// server that takes it draws none of its own over the window.
+    OwnFrame,
+    /// The app asks for its window to be minimised: its own minimise
+    /// button.
+    Minimise,
+    /// The app asks for its window to be zoomed, or zoomed back: its own
+    /// maximise button.
+    Zoom,
     /// The app named the parts of its window that are glass, or changed
     /// them (`Compositor.glass`): what is behind the window shows there,
     /// blurred, through the app's pixels, which keep their alpha.
@@ -120,6 +133,7 @@ pub struct WindowEvent {
     fullscreen: bool,
     text_input: bool,
     bar_height: f64,
+    own_frame: bool,
 }
 
 impl WindowEvent {
@@ -135,6 +149,7 @@ impl WindowEvent {
             fullscreen: false,
             text_input: false,
             bar_height: 0.0,
+            own_frame: false,
         }
     }
 
@@ -170,6 +185,12 @@ impl WindowEvent {
             },
             Happened::Move(id) => WindowEvent::blank(WindowEventKind::Move, id),
             Happened::TitleAction(id) => WindowEvent::blank(WindowEventKind::TitleAction, id),
+            Happened::OwnFrame(id, own_frame) => WindowEvent {
+                own_frame,
+                ..WindowEvent::blank(WindowEventKind::OwnFrame, id)
+            },
+            Happened::Minimise(id) => WindowEvent::blank(WindowEventKind::Minimise, id),
+            Happened::Zoom(id) => WindowEvent::blank(WindowEventKind::Zoom, id),
             Happened::Glass(id) => WindowEvent::blank(WindowEventKind::Glass, id),
             Happened::Closed(id) => WindowEvent::blank(WindowEventKind::Closed, id),
         }
@@ -223,6 +244,12 @@ impl WindowEvent {
     #[saule(getter)]
     pub fn cursor(&self) -> String {
         self.cursor.clone()
+    }
+
+    /// For `OwnFrame`: whether the app draws its window's whole frame.
+    #[saule(getter, name = "ownFrame")]
+    pub fn own_frame(&self) -> bool {
+        self.own_frame
     }
 
     /// For `TextInput`: whether the app wants typed text.
@@ -701,6 +728,26 @@ impl Handler for Apps {
                     Ok(Vec::new())
                 })
             }
+            "setOwnFrame" => {
+                let [id, Wire::Bool(on)] = args.as_slice() else {
+                    return Err("setOwnFrame(id, on)".into());
+                };
+                let id = int(id)?;
+                let on = *on;
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(Happened::OwnFrame(id, on));
+                    Ok(Vec::new())
+                })
+            }
+            "minimise" | "zoom" => {
+                let id = int(args.first().ok_or_else(|| format!("{method}(id)"))?)?;
+                with_server(|s| {
+                    Apps::owned(s, from, id)?;
+                    s.happened.push(if method == "minimise" { Happened::Minimise(id) } else { Happened::Zoom(id) });
+                    Ok(Vec::new())
+                })
+            }
             "startMove" | "titleAction" => {
                 let id = int(args.first().ok_or_else(|| format!("{method}(id)"))?)?;
                 with_server(|s| {
@@ -1119,5 +1166,20 @@ mod touch_tests {
         // A mouse after a finger, or a finger after a mouse.
         assert!(touch_to_tell(Some(true), false));
         assert!(touch_to_tell(Some(false), true));
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{Happened, WindowEvent, WindowEventKind};
+
+    #[test]
+    fn an_app_that_draws_its_whole_frame_and_its_buttons_asks_are_passed_on() {
+        let own = WindowEvent::from_happened(Happened::OwnFrame(4, true));
+        assert!(own.kind == WindowEventKind::OwnFrame && own.own_frame && own.id == 4);
+        let given_back = WindowEvent::from_happened(Happened::OwnFrame(4, false));
+        assert!(!given_back.own_frame);
+        assert!(WindowEvent::from_happened(Happened::Minimise(4)).kind == WindowEventKind::Minimise);
+        assert!(WindowEvent::from_happened(Happened::Zoom(4)).kind == WindowEventKind::Zoom);
     }
 }
