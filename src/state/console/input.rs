@@ -291,8 +291,9 @@ fn only_key(file: &File, code: u16) -> bool {
     const EVIOCSMASK: c_ulong = (1 << 30) | (16 << 16) | ((b'E' as c_ulong) << 8) | 0x93;
     let mut keys = [0u8; 96];
     keys[code as usize / 8] = 1 << (code % 8);
-    // For the type `EV_SYN` the codes are the types heard at all.
-    let kinds = [1u8 << EV_KEY, 0, 0, 0];
+    // For the type `EV_SYN` the codes are the types heard at all. The
+    // kernel takes whole 64-bit words of either.
+    let kinds = (1u64 << EV_KEY).to_ne_bytes();
     let set = |kind: u16, codes: &[u8]| {
         let mask = Mask { kind: u32::from(kind), size: codes.len() as u32, codes: codes.as_ptr() as u64 };
         // SAFETY: the request reads one `input_mask`, and from where it
