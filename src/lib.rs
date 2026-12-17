@@ -54,6 +54,7 @@ mod graphics;
 mod headless;
 mod image;
 mod controllers;
+mod touch_controller;
 mod devices;
 mod keyboard;
 mod layout;

@@ -209,10 +209,15 @@ mod read {
             .filter_map(|code| axis_now(&file, code).map(|(_, least, most)| (code, (least, most))))
             .collect();
         let length = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let name = String::from_utf8_lossy(&name[..length]).trim().to_string();
+        // One drawn on the screen: nobody connected it.
+        if name == crate::touch_controller::NAME {
+            return None;
+        }
         Some(Open {
             file,
             family: layout::family(id[1]),
-            name: String::from_utf8_lossy(&name[..length]).trim().to_string(),
+            name,
             axes,
         })
     }

@@ -330,6 +330,11 @@ impl Controller {
         if !(BTN_JOYSTICK..BTN_TOOL_PEN).any(|code| has(&key_bits, code)) {
             return None;
         }
+        // One drawn on the screen is not one connected.
+        let name = named(&name);
+        if name == crate::touch_controller::NAME {
+            return None;
+        }
         let axes = (0..ABS_MT_SLOT)
             .filter(|&code| has(&abs_bits, code))
             .map(|code| {
@@ -340,7 +345,7 @@ impl Controller {
             })
             .collect();
         let home = has(&key_bits, BTN_MODE).then(open).flatten().filter(|f| only_key(f, BTN_MODE));
-        Some(Controller { file, model: (id[1], id[2]), name: named(&name), axes, home, home_down: false })
+        Some(Controller { file, model: (id[1], id[2]), name, axes, home, home_down: false })
     }
 
     /// The middle button, where it went down or came up since it was last
