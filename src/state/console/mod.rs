@@ -64,6 +64,9 @@ pub(super) struct Console {
     /// Dropped last: the terminal comes back once the screen is let go.
     _vt: Option<Vt>,
     cursor: Cursor,
+    /// What it was last drawn as, and that picture (`look`).
+    looked: cursor::Look,
+    picture: cursor::Picture,
     cursor_visible: bool,
     /// The pointer was hidden for a finger (see `crate::pointer::touching`).
     touch_hidden: bool,
@@ -76,7 +79,7 @@ pub(super) struct Console {
     opacity: f32,
     /// Where the cursor was last shown, as what, and how faded (in 256ths):
     /// a cursor drawn into the frames needs a new frame when any changes.
-    shown: Option<((i32, i32), Cursor, u8)>,
+    shown: Option<((i32, i32), cursor::Look, u8)>,
     /// When the program was last told the pointer moved, and when it is
     /// next to be, for motion held back (see `rest`).
     motion_told: Instant,
@@ -90,6 +93,9 @@ pub(super) struct Console {
 /// the hardware cursor shows it moving in between.
 const MOTION_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// The pointer before anything says otherwise.
+const ARROW: cursor::Look = cursor::Look { style: Cursor::Arrow, round: false, scale: 1.0 };
+
 impl Console {
     pub(super) fn open() -> Result<Console, String> {
         let vt = Vt::take();
@@ -101,6 +107,8 @@ impl Console {
             display,
             _vt: vt,
             cursor: Cursor::Arrow,
+            looked: ARROW,
+            picture: cursor::Picture::of(ARROW),
             cursor_visible: true,
             // Hidden from the start where only a finger points (`Input::open`).
             touch_hidden: crate::pointer::touching(),
@@ -162,8 +170,8 @@ impl Console {
     /// Give the hardware cursor the current image, or find out there is no
     /// hardware cursor.
     fn upload_cursor(&mut self) {
-        let shape = cursor::shape(self.cursor);
-        let mut image = shape.argb(display::CURSOR_SIZE);
+        self.draw_cursor();
+        let mut image = self.picture.argb(display::CURSOR_SIZE);
         fade::faded(&mut image, self.opacity);
         self.hardware_cursor = self.display.set_cursor_image(&image);
         if self.hardware_cursor {
@@ -181,6 +189,22 @@ impl Console {
             };
             eprintln!("shine: mouse cursor: {how}");
         }
+    }
+
+    /// What the pointer looks like now.
+    fn look(&self) -> cursor::Look {
+        cursor::Look { style: self.cursor, round: crate::pointer::round(), scale: self.scale() }
+    }
+
+    /// Have the picture that is (`look`); whether it is another.
+    fn draw_cursor(&mut self) -> bool {
+        let look = self.look();
+        if look == self.looked {
+            return false;
+        }
+        self.looked = look;
+        self.picture = cursor::Picture::of(look);
+        true
     }
 
     /// The program wants the pointer shown, as a shape and not hidden,
@@ -219,14 +243,14 @@ impl Console {
     }
 
     /// What a cursor drawn into the frames shows now.
-    fn drawn(&self) -> Option<((i32, i32), Cursor, u8)> {
+    fn drawn(&self) -> Option<((i32, i32), cursor::Look, u8)> {
         (!self.hardware_cursor && self.shows_cursor())
-            .then(|| (self.panel_pointer(), self.cursor, (self.opacity * 255.0).round() as u8))
+            .then(|| (self.panel_pointer(), self.look(), (self.opacity * 255.0).round() as u8))
     }
 
     fn move_hardware_cursor(&mut self) {
         let (x, y) = self.panel_pointer();
-        let hot = cursor::shape(self.cursor).hotspot;
+        let hot = self.picture.hotspot;
         self.display.move_cursor(x - hot.0, y - hot.1);
     }
 
@@ -270,6 +294,10 @@ impl Backend for Console {
                 }
             }
         }
+        // Round now, or an arrow again (`Mouse.setRound`).
+        if self.hardware_cursor && self.looked.round != crate::pointer::round() {
+            self.upload_cursor();
+        }
         let moved = self.pointer() != before;
         self.play(moved);
         if self.hardware_cursor && self.shows_cursor() && moved {
@@ -280,9 +308,13 @@ impl Backend for Console {
     fn present(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         self.pump();
         let drawn = self.drawn();
+        if drawn.is_some() {
+            self.draw_cursor();
+        }
+        let picture = &self.picture;
         self.display.present(buf, w, h, self.turns, |frame, pitch, sw, sh| {
-            if let Some(((x, y), style, opacity)) = drawn {
-                cursor::shape(style).draw_at(frame, pitch, sw, sh, x, y, f32::from(opacity) / 255.0);
+            if let Some(((x, y), _, opacity)) = drawn {
+                picture.draw_at(frame, pitch, sw, sh, x, y, f32::from(opacity) / 255.0);
             }
         });
         self.shown = drawn;

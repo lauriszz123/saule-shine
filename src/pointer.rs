@@ -25,6 +25,9 @@ struct Feel {
     pad_scroll: f64,
     pad_natural: bool,
     tap: bool,
+    /// Whether a game controller's touchpad moves the pointer, and how far.
+    controller_pad: bool,
+    controller_pad_speed: f64,
     /// A mouse moved fast goes further; a tap and a touch drags; a scroll
     /// let go of while moving carries on.
     quick: bool,
@@ -44,6 +47,8 @@ static FEEL: Mutex<Feel> = Mutex::new(Feel {
     pad_scroll: 1.0,
     pad_natural: false,
     tap: true,
+    controller_pad: true,
+    controller_pad_speed: 1.0,
     quick: true,
     tap_drag: true,
     coasts: true,
@@ -147,6 +152,14 @@ pub(crate) fn pad_speed() -> f64 {
     feel().pad_speed
 }
 
+/// How far the pointer goes for a finger's movement on a game controller's
+/// touchpad; none when it does not move the pointer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn controller_pad() -> Option<f64> {
+    let feel = feel();
+    feel.controller_pad.then_some(feel.controller_pad_speed)
+}
+
 /// Whether a tap on a touchpad is a click.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn tap_to_click() -> bool {
@@ -228,6 +241,35 @@ fn mouse_set_buttons_swapped(on: bool) {
 #[saule_export(class = "Mouse", name = "setTouchpadSpeed")]
 fn mouse_set_touchpad_speed(speed: f64) {
     change(|f| f.pad_speed = speed.clamp(0.1, 5.0));
+}
+
+/// `Mouse.setControllerTouchpad(on, speed)` — whether the touchpad of a game
+/// controller (a PlayStation one's) moves the pointer, clicks and scrolls,
+/// and how far it takes it, as `Mouse.setTouchpadSpeed` has it for a
+/// touchpad. It does unless turned off.
+#[saule_export(class = "Mouse", name = "setControllerTouchpad")]
+fn mouse_set_controller_touchpad(on: bool, speed: f64) {
+    change(|f| {
+        f.controller_pad = on;
+        f.controller_pad_speed = speed.clamp(0.1, 5.0);
+    });
+}
+
+/// Whether the pointer is drawn round ([`mouse_set_round`]).
+static ROUND: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn round() -> bool {
+    ROUND.load(Ordering::Relaxed)
+}
+
+/// `Mouse.setRound(on)` — on the bare screen, the pointer is a round spot,
+/// a finger's end, and a bar over text, for a screen made to be touched:
+/// not an arrow or a hand. The arrows that resize stay. Off unless turned
+/// on; in a window on another desktop that desktop draws the pointer.
+#[saule_export(class = "Mouse", name = "setRound")]
+fn mouse_set_round(on: bool) {
+    ROUND.store(on, Ordering::Relaxed);
 }
 
 /// `Mouse.setTouchpadScrollSpeed(speed)` — how far two fingers scroll.

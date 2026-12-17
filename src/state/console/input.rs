@@ -79,6 +79,8 @@ const BTN_TOOL_PEN: u16 = 0x140;
 /// A joystick's first button; a gamepad's run on from it to just before
 /// the pen's (`BTN_GAMEPAD` is 0x130, `BTN_SOUTH`).
 const BTN_JOYSTICK: u16 = 0x120;
+/// A controller's button in the middle: PlayStation's PS, Xbox's, HOME.
+const BTN_MODE: u16 = 0x13c;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
 const BTN_TOOL_QUADTAP: u16 = 0x14f;
@@ -136,6 +138,12 @@ fn eviocgabs(axis: u16) -> c_ulong {
     (2 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + axis as c_ulong)
 }
 
+/// A device's name, as the kernel wrote it: up to its first zero.
+fn named(name: &[u8]) -> String {
+    let length = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..length]).trim().to_string()
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct AbsInfo {
@@ -161,6 +169,11 @@ struct Device {
     path: PathBuf,
     file: File,
     pointer: Pointer,
+    /// Its vendor and product.
+    model: (u16, u16),
+    /// Part of a game controller: its touchpad, or the mouse or keyboard
+    /// one says it is as well.
+    of_controller: bool,
     /// What it is, for [`crate::devices`]: `None` for the buttons on the
     /// case, the lid and the like, which nothing is set on.
     found: Option<Found>,
@@ -225,10 +238,7 @@ fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; EVENT_SIZE] {
 /// for a touchscreen, a controller plugged in hid the pointer, and its
 /// sticks moved it.
 fn for_games(has_key: impl Fn(u16) -> bool, accelerometer: bool) -> bool {
-    let buttons = (BTN_JOYSTICK..BTN_TOOL_PEN).any(&has_key);
-    let points = has_key(BTN_LEFT) || has_key(BTN_TOUCH);
-    let types = has_key(KEY_A) && has_key(KEY_Z);
-    accelerometer || (buttons && !points && !types)
+    accelerometer || devices::controls(has_key)
 }
 
 /// What opening an input device came to.
@@ -252,26 +262,68 @@ const PUSHED: f64 = 0.3;
 /// controller lying on a table says it moves.
 struct Controller {
     file: File,
+    /// Its vendor and product, and its name.
+    model: (u16, u16),
+    name: String,
     /// Each axis: its code, where it rested when opened, and how far from
     /// there is a push.
     axes: Vec<(u16, i32, i32)>,
+    /// It opened a second time, to hear its middle button and nothing
+    /// else ([`only_key`]): what the program waits on, where every
+    /// movement of a stick would wake it.
+    home: Option<File>,
+    home_down: bool,
+}
+
+/// What a program is told the middle button of a controller is called.
+const HOME: &str = "controllerhome";
+
+/// Have `file`, an input device, say only when the key `code` goes down or
+/// up (`EVIOCSMASK`); whether it does.
+fn only_key(file: &File, code: u16) -> bool {
+    #[repr(C)]
+    struct Mask {
+        kind: u32,
+        size: u32,
+        codes: u64,
+    }
+    // `_IOW('E', 0x93, struct input_mask)`.
+    const EVIOCSMASK: c_ulong = (1 << 30) | (16 << 16) | ((b'E' as c_ulong) << 8) | 0x93;
+    let mut keys = [0u8; 96];
+    keys[code as usize / 8] = 1 << (code % 8);
+    // For the type `EV_SYN` the codes are the types heard at all.
+    let kinds = [1u8 << EV_KEY, 0, 0, 0];
+    let set = |kind: u16, codes: &[u8]| {
+        let mask = Mask { kind: u32::from(kind), size: codes.len() as u32, codes: codes.as_ptr() as u64 };
+        // SAFETY: the request reads one `input_mask`, and from where it
+        // points as many bytes as it says, which `codes` is.
+        unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSMASK, &mask) >= 0 }
+    };
+    set(EV_KEY, &keys) && set(EV_SYN, &kinds)
 }
 
 impl Controller {
     fn open(path: &std::path::Path) -> Option<Controller> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-            .ok()?;
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)
+                .ok()
+        };
+        let file = open()?;
         let fd = file.as_raw_fd();
         let mut abs_bits = [0u8; 8];
         let mut key_bits = [0u8; 96];
+        let mut name = [0u8; 128];
+        let mut id = [0u16; 4];
         // Safety: each request writes at most the length encoded in it into
         // the array passed, which is that long.
         unsafe {
             libc::ioctl(fd, eviocgbit(EV_ABS, abs_bits.len()), abs_bits.as_mut_ptr());
             libc::ioctl(fd, eviocgbit(EV_KEY, key_bits.len()), key_bits.as_mut_ptr());
+            libc::ioctl(fd, eviocgname(name.len() - 1), name.as_mut_ptr());
+            libc::ioctl(fd, EVIOCGID, id.as_mut_ptr());
         }
         let has = |bits: &[u8], code: u16| bits[code as usize / 8] & (1 << (code % 8)) != 0;
         if !(BTN_JOYSTICK..BTN_TOOL_PEN).any(|code| has(&key_bits, code)) {
@@ -286,7 +338,33 @@ impl Controller {
                 (code, info.value, pushed_by(info.minimum, info.maximum))
             })
             .collect();
-        Some(Controller { file, axes })
+        let home = has(&key_bits, BTN_MODE).then(open).flatten().filter(|f| only_key(f, BTN_MODE));
+        Some(Controller { file, model: (id[1], id[2]), name: named(&name), axes, home, home_down: false })
+    }
+
+    /// The middle button, where it went down or came up since it was last
+    /// asked: each, in order.
+    fn home(&mut self) -> Vec<bool> {
+        let mut went = Vec::new();
+        let Some(file) = &mut self.home else {
+            return went;
+        };
+        let mut buf = [0u8; EVENT_SIZE * 16];
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for raw in buf[..n].as_chunks::<EVENT_SIZE>().0 {
+                let kind = u16::from_ne_bytes([raw[16], raw[17]]);
+                let code = u16::from_ne_bytes([raw[18], raw[19]]);
+                let value = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                if kind == EV_KEY && code == BTN_MODE && value != 2 && self.home_down != (value == 1) {
+                    self.home_down = value == 1;
+                    went.push(self.home_down);
+                }
+            }
+        }
+        went
     }
 
     /// Read what it said; whether a button was pressed or a stick, a
@@ -480,17 +558,18 @@ impl Device {
             }
             Pointer::Relative => None,
         };
-        let length = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         let found = kind.map(|kind| Found {
             kind,
             built_in: BUILT_IN_BUSES.contains(&id[0]),
-            name: String::from_utf8_lossy(&name[..length]).trim().to_string(),
+            name: named(&name),
         });
 
         Ok(Device {
             path,
             file,
             pointer,
+            model: (id[1], id[2]),
+            of_controller: false,
             found,
             abs: (None, None),
             at,
@@ -607,7 +686,8 @@ impl Input {
         // phone): the pointer starts as a finger, not drawn in the middle
         // of the screen until the first touch. A mouse or touchpad moved
         // shows it again, as ever.
-        let kinds: Vec<Kind> = input.devices.iter().filter_map(|d| d.found.as_ref().map(|f| f.kind)).collect();
+        let own = input.devices.iter().filter(|d| !d.of_controller);
+        let kinds: Vec<Kind> = own.filter_map(|d| d.found.as_ref().map(|f| f.kind)).collect();
         if starts_as_finger(&kinds) {
             crate::pointer::set_touching(true);
         }
@@ -698,9 +778,22 @@ impl Input {
         }
     }
 
-    /// Say what devices there are now.
-    fn tell(&self) {
-        devices::set(self.devices.iter().filter_map(|d| d.found.clone()).collect());
+    /// Say what devices there are now. A controller's own touchpad is said
+    /// to be one; a mouse or a keyboard that one says it is as well (a
+    /// Steam one) is not said at all.
+    fn tell(&mut self) {
+        let controllers: Vec<(u16, u16)> = self.controllers.iter().map(|c| c.model).collect();
+        let mut all: Vec<Found> = Vec::new();
+        for device in &mut self.devices {
+            device.of_controller = device.model != (0, 0) && controllers.contains(&device.model);
+            all.extend(device.found.clone().and_then(|found| as_told(found, device.of_controller)));
+        }
+        all.extend(self.controllers.iter().map(|c| Found {
+            kind: Kind::Controller,
+            built_in: false,
+            name: c.name.clone(),
+        }));
+        devices::set(all);
     }
 
     pub(super) fn held(&self) -> &[Key] {
@@ -722,9 +815,11 @@ impl Input {
             || self.devices.iter().any(|d| d.pad.as_ref().is_some_and(|p| p.coasting()))
     }
 
-    /// What can be waited on for input to arrive: each device's descriptor.
+    /// What can be waited on for input to arrive: each device's descriptor,
+    /// and each controller's that says only its middle button.
     pub(super) fn fds(&self) -> Vec<std::os::fd::RawFd> {
-        self.devices.iter().map(|d| d.file.as_raw_fd()).collect()
+        let homes = self.controllers.iter().filter_map(|c| c.home.as_ref());
+        self.devices.iter().map(|d| &d.file).chain(homes).map(|f| f.as_raw_fd()).collect()
     }
 
     /// When the devices are next looked for: a keyboard or a mouse plugged
@@ -813,7 +908,8 @@ impl Input {
             let Some(pad) = &mut device.pad else {
                 continue;
             };
-            if !crate::pointer::coasts() {
+            let silent = device.of_controller && crate::pointer::controller_pad().is_none();
+            if silent || !crate::pointer::coasts() {
                 pad.still();
             }
             let (across, down) = pad.coast(since);
@@ -878,7 +974,12 @@ impl Input {
     fn read_controllers(&mut self) {
         let now = Instant::now();
         let mut i = 0;
+        let connected = self.controllers.len();
         while i < self.controllers.len() {
+            for down in self.controllers[i].home() {
+                crate::keyboard::push_named(HOME, down);
+                self.happened += 1;
+            }
             match self.controllers[i].used() {
                 Some(used) => {
                     if used {
@@ -887,9 +988,16 @@ impl Input {
                     i += 1;
                 }
                 None => {
-                    self.controllers.remove(i);
+                    // Gone with its button down: it is up.
+                    if self.controllers.remove(i).home_down {
+                        crate::keyboard::push_named(HOME, false);
+                        self.happened += 1;
+                    }
                 }
             }
+        }
+        if self.controllers.len() != connected {
+            self.tell();
         }
     }
 
@@ -987,11 +1095,20 @@ impl Input {
         };
         let moved = pad.report(at);
         let dragging = pad.dragging();
+        let speed = if d.of_controller {
+            // Turned off, its fingers are still followed, and move nothing.
+            let Some(speed) = crate::pointer::controller_pad() else {
+                return;
+            };
+            speed
+        } else {
+            crate::pointer::pad_speed()
+        };
         if moved.pointer != (0.0, 0.0) {
             // A slow sweep of the pad's width covers about the screen's,
             // or as much of it as keeps the pad's own shape.
             let (wide, high) = ((x.1 - x.0) as f64, (y.1 - y.0) as f64);
-            let reach = bounds.0.min(bounds.1 * wide / high) * crate::pointer::pad_speed();
+            let reach = bounds.0.min(bounds.1 * wide / high) * speed;
             self.move_by(moved.pointer.0 * reach, moved.pointer.1 * reach);
         }
         if moved.scroll != (0.0, 0.0) {
@@ -1117,6 +1234,7 @@ impl Input {
     fn key(&mut self, device: usize, code: u16, value: i32) {
         let down = value != 0;
         let touchpad = matches!(self.devices[device].pointer, Pointer::Touchpad { .. });
+        let silent = touchpad && self.devices[device].of_controller && crate::pointer::controller_pad().is_none();
         match code {
             // A touchpad's own button, where the whole pad is the button:
             // the secondary one with two fingers on it.
@@ -1127,7 +1245,9 @@ impl Input {
                     Some(pad) => pad.released(),
                     None => {}
                 }
-                self.buttons.set(d.pad_button, down);
+                if !silent || !down {
+                    self.buttons.set(d.pad_button, down);
+                }
             }
             BTN_LEFT => self.buttons.set(0, down),
             BTN_RIGHT => self.buttons.set(1, down),
@@ -1159,7 +1279,7 @@ impl Input {
                     // tap.
                     (Some(pad), _) => {
                         let tapped = pad.touched(down, now, typing);
-                        let taps = crate::pointer::tap_to_click();
+                        let taps = crate::pointer::tap_to_click() && !silent;
                         match tapped {
                             Some(Tap::Click(button)) if taps => {
                                 self.buttons.set(button, true);
@@ -1320,6 +1440,17 @@ mod position_tests {
     }
 }
 
+/// What is said of `found`, part of a game controller or not.
+fn as_told(mut found: Found, of_controller: bool) -> Option<Found> {
+    if of_controller {
+        if found.kind != Kind::Touchpad {
+            return None;
+        }
+        found.kind = Kind::ControllerTouchpad;
+    }
+    Some(found)
+}
+
 /// Whether the pointer starts as a finger with these devices: a
 /// touchscreen, and no mouse, touchpad or drawing tablet.
 fn starts_as_finger(kinds: &[Kind]) -> bool {
@@ -1393,6 +1524,17 @@ mod game_tests {
         // A long pause, and it starts again.
         play = Some(play_on(play, at(5000)));
         assert_eq!(play, Some((at(5000), at(5000))));
+    }
+
+    #[test]
+    fn a_controller_s_parts_are_not_a_touchpad_a_mouse_or_a_keyboard() {
+        let found = |kind| Found { kind, built_in: false, name: "Wireless Controller Touchpad".into() };
+        let said = |kind, of| as_told(found(kind), of).map(|f| f.kind);
+        assert_eq!(said(Kind::Touchpad, true), Some(Kind::ControllerTouchpad));
+        assert_eq!(said(Kind::Mouse, true), None);
+        assert_eq!(said(Kind::Keyboard, true), None);
+        assert_eq!(said(Kind::Touchpad, false), Some(Kind::Touchpad));
+        assert_eq!(said(Kind::Mouse, false), Some(Kind::Mouse));
     }
 
     #[test]

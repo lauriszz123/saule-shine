@@ -53,6 +53,7 @@ mod gpu;
 mod graphics;
 mod headless;
 mod image;
+mod controllers;
 mod devices;
 mod keyboard;
 mod layout;

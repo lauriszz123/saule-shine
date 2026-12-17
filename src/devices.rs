@@ -22,6 +22,29 @@ pub(crate) enum Kind {
     /// A pointer that says where it is, not how far it moved: a drawing
     /// tablet, or a virtual machine's pointer.
     Tablet,
+    /// A game controller, and its touchpad (a PlayStation one's), which
+    /// is not one to point with beside a keyboard.
+    Controller,
+    ControllerTouchpad,
+}
+
+/// Whether what has these keys and buttons is a game controller's buttons:
+/// a joystick's or a gamepad's, and neither a mouse's, a touch's nor a
+/// keyboard's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn controls(has_key: impl Fn(u16) -> bool) -> bool {
+    const KEY_A: u16 = 30;
+    const KEY_Z: u16 = 44;
+    const BTN_LEFT: u16 = 0x110;
+    const BTN_TOUCH: u16 = 0x14a;
+    /// A joystick's first button; a gamepad's run on from it to just
+    /// before the pen's (`BTN_GAMEPAD` is 0x130, `BTN_SOUTH`).
+    const BTN_JOYSTICK: u16 = 0x120;
+    const BTN_TOOL_PEN: u16 = 0x140;
+    let buttons = (BTN_JOYSTICK..BTN_TOOL_PEN).any(&has_key);
+    let points = has_key(BTN_LEFT) || has_key(BTN_TOUCH);
+    let types = has_key(KEY_A) && has_key(KEY_Z);
+    buttons && !points && !types
 }
 
 impl Kind {
@@ -32,6 +55,8 @@ impl Kind {
             Kind::Touchpad => "touchpad",
             Kind::Touchscreen => "touchscreen",
             Kind::Tablet => "tablet",
+            Kind::Controller => "controller",
+            Kind::ControllerTouchpad => "controller-touchpad",
         }
     }
 }
@@ -54,7 +79,8 @@ pub(crate) fn set(found: Vec<Found>) {
 }
 
 /// `Devices.list()` — each input device as `"kind<TAB>where<TAB>name"`:
-/// kind is `keyboard`, `mouse`, `touchpad`, `touchscreen` or `tablet`;
+/// kind is `keyboard`, `mouse`, `touchpad`, `touchscreen`, `tablet`,
+/// `controller` (a game controller) or `controller-touchpad`;
 /// where is `built-in` or `connected`. Empty in a window on another
 /// desktop.
 #[saule_export(class = "Devices", name = "list")]
