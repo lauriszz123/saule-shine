@@ -25,6 +25,7 @@
 //! | `setTitleBar(id, height)` | one-way: the app draws the window's top strip itself, `height` high (0: the server's title bar) |
 //! | `setGlass(id, rects)` | one-way: the parts of the window that are glass, `{x, y, w, h}` each; its frames keep their alpha while there are any |
 //! | `startMove(id)`, `titleAction(id)` | one-way: the app's strip pressed, or double-clicked, where none of its controls is |
+//! | `holdPointer(id, on)` | one-way: while the window has the keyboard, the pointer stays where it is and the window is told `moved` instead (a game turning its view); or no longer |
 //! | `getClipboard() -> text`, `setClipboard(text)` | the clipboard the server keeps for all its apps, so that what is copied in one is pasted in another |
 //!
 //! **Server → app**, one-way calls on `events`:
@@ -36,6 +37,7 @@
 //! | `text(text)` | typed text, already through the server's keyboard layout |
 //! | `scale(scale)` | the scale the server draws at, for the window to draw at too |
 //! | `pointer(x, y)`, `leave()` | the pointer over the window, in its own coordinates; or gone from it |
+//! | `moved(dx, dy, rawX, rawY)` | the pointer is held for the window: how far it would have moved, and how far the mouse itself went |
 //! | `button(button, down)`, `wheel(dx, dy)` | mouse buttons (1 left, 2 right, 3 middle) and the wheel |
 //! | `titleBar(on, left, right)` | whether the server took the app's top strip, and how far its window buttons reach in from the window's left and right edges |
 //! | `focus(focused)`, `close()` | keyboard focus; the user asked to close the window |

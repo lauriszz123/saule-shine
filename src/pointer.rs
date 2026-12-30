@@ -532,6 +532,69 @@ pub(crate) fn set_touching(touching: bool) {
     }
 }
 
+/// The pointer held in place for the window that asked for it (a game
+/// turning its view with the mouse), and how far it would have moved since
+/// that was last taken: as the pointer goes, then as the mouse itself went.
+struct Hold {
+    on: bool,
+    moved: Option<[f64; 4]>,
+}
+
+static HOLD: Mutex<Hold> = Mutex::new(Hold { on: false, moved: None });
+
+/// Hold the pointer where it is, or let it go again.
+pub(crate) fn hold(on: bool) {
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if hold.on != on {
+        *hold = Hold { on, moved: None };
+    }
+}
+
+/// The pointer is to move `by`, the mouse having gone `raw`: true where it
+/// is held, the movement kept for the window that holds it.
+pub(crate) fn held(by: (f64, f64), raw: (f64, f64)) -> bool {
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if hold.on && (by != (0.0, 0.0) || raw != (0.0, 0.0)) {
+        let [x, y, raw_x, raw_y] = hold.moved.unwrap_or_default();
+        hold.moved = Some([x + by.0, y + by.1, raw_x + raw.0, raw_y + raw.1]);
+    }
+    hold.on
+}
+
+/// Whether there is movement to take.
+pub(crate) fn held_moved() -> bool {
+    HOLD.lock().unwrap_or_else(|e| e.into_inner()).moved.is_some()
+}
+
+/// The movement since it was last taken, where there was any.
+pub(crate) fn take_held() -> Option<[f64; 4]> {
+    HOLD.lock().unwrap_or_else(|e| e.into_inner()).moved.take()
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_pointer_stays_and_its_movement_is_kept_until_taken() {
+        assert!(!held((3.0, 0.0), (2.0, 0.0)), "not held: the pointer moves");
+        assert!(!held_moved());
+        hold(true);
+        assert!(held((3.0, 1.0), (2.0, 1.0)));
+        assert!(held((4.0, -2.0), (2.0, -1.0)));
+        // Asked for again while held: nothing of it is lost.
+        hold(true);
+        assert_eq!(take_held(), Some([7.0, -1.0, 4.0, 0.0]));
+        assert_eq!(take_held(), None);
+        // Let go of: what was left is not the next one's to hear.
+        assert!(held((5.0, 5.0), (5.0, 5.0)));
+        hold(false);
+        hold(true);
+        assert_eq!(take_held(), None);
+        hold(false);
+    }
+}
+
 /// Each finger on a touchscreen now, by itself: its number (the same
 /// while it stays down) and where it is, in window pixels. The pointer
 /// follows one finger at a time (a second lets go of the first, as typing

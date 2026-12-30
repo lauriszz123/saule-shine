@@ -305,6 +305,23 @@ struct Win {
     /// Whether the pointer was last told to the app as a finger
     /// (`tell_touch`); `None` before it was told at all.
     told_touch: Option<bool>,
+    /// Whether the window has the keyboard (`Compositor.sendFocus`).
+    focused: bool,
+    /// The app wants the pointer held while it has (`holdPointer`).
+    holds: bool,
+}
+
+/// The window the pointer is held for: the one with the keyboard, where it
+/// asked. Any other window, or the server's own search or menu, taking the
+/// keyboard frees the pointer.
+fn holder(windows: impl IntoIterator<Item = (i64, bool, bool)>) -> Option<i64> {
+    windows.into_iter().find(|&(_, focused, holds)| focused && holds).map(|(id, ..)| id)
+}
+
+impl Server {
+    fn holder(&self) -> Option<i64> {
+        holder(self.windows.iter().map(|(&id, w)| (id, w.focused, w.holds)))
+    }
 }
 
 struct Server {
@@ -528,6 +545,8 @@ impl Handler for Apps {
                             shared_size: (0, 0),
                             glass: Vec::new(),
                             told_touch: None,
+                            focused: false,
+                            holds: false,
                         },
                     );
                     s.happened.push(Happened::Opened(id, title, w, h, resizable));
@@ -671,6 +690,16 @@ impl Handler for Apps {
                 with_server(|s| {
                     Apps::owned(s, from, id)?;
                     s.happened.push(Happened::TextInput(id, on));
+                    Ok(Vec::new())
+                })
+            }
+            "holdPointer" => {
+                let [id, Wire::Bool(on)] = args.as_slice() else {
+                    return Err("holdPointer(id, on)".into());
+                };
+                let (id, on) = (int(id)?, *on);
+                with_server(|s| {
+                    Apps::owned(s, from, id)?.holds = on;
                     Ok(Vec::new())
                 })
             }
@@ -879,6 +908,11 @@ fn compositor_poll() -> Result<Vec<WindowEvent>, String> {
         Ok(std::mem::take(&mut s.happened))
     })?;
     result?;
+    let holder = with_server(|s| Ok(s.holder()))?;
+    crate::pointer::hold(holder.is_some());
+    if let (Some(id), Some(moved)) = (holder, crate::pointer::take_held()) {
+        tell(id, "moved", Vec::from(moved.map(Wire::Float)))?;
+    }
 
     Ok(happened.into_iter().map(WindowEvent::from_happened).collect())
 }
@@ -1140,6 +1174,13 @@ fn compositor_send_zoom(id: i64, scale: f64, x: f64, y: f64) -> Result<(), Strin
 /// focus.
 #[saule_export(class = "Compositor", name = "sendFocus")]
 fn compositor_send_focus(id: i64, focused: bool) -> Result<(), String> {
+    with_server(|s| {
+        if let Some(win) = s.windows.get_mut(&id) {
+            win.focused = focused;
+        }
+        crate::pointer::hold(s.holder().is_some());
+        Ok(())
+    })?;
     tell(id, "focus", vec![Wire::Bool(focused)])
 }
 
@@ -1166,6 +1207,18 @@ mod touch_tests {
         // A mouse after a finger, or a finger after a mouse.
         assert!(touch_to_tell(Some(true), false));
         assert!(touch_to_tell(Some(false), true));
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::holder;
+
+    #[test]
+    fn the_pointer_is_held_only_for_the_window_with_the_keyboard_that_asked() {
+        assert_eq!(holder([]), None);
+        assert_eq!(holder([(1, true, false), (2, false, true)]), None, "asked, but another has the keyboard");
+        assert_eq!(holder([(1, false, false), (2, true, true)]), Some(2));
     }
 }
 

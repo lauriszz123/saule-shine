@@ -93,6 +93,10 @@ pub(super) struct Console {
 /// the hardware cursor shows it moving in between.
 const MOTION_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// The same for a pointer held for a window (`pointer::hold`): a game's
+/// view turns by it, and is to have it for each frame it draws.
+const HELD_EVERY: std::time::Duration = std::time::Duration::from_millis(8);
+
 /// The pointer before anything says otherwise.
 const ARROW: cursor::Look = cursor::Look { style: Cursor::Arrow, round: false, scale: 1.0 };
 
@@ -402,7 +406,10 @@ impl Backend for Console {
             // came (an app's frame or call is on the other descriptors, or
             // a call to the program's own services on those it gave).
             let other = self.input.happened() != happened || fds[watched..].iter().any(|p| p.revents != 0);
-            let moved = self.pointer() != at;
+            // A held pointer's movement is told at the same pace.
+            let held = crate::pointer::held_moved();
+            let moved = self.pointer() != at || held;
+            let every = if held { HELD_EVERY } else { MOTION_EVERY };
             let due = self.motion_due.is_some_and(|due| now >= due);
             if ready <= 0 || other || due || !self.hardware_cursor || started.elapsed() >= timeout {
                 self.motion_due = None;
@@ -416,11 +423,11 @@ impl Backend for Console {
             }
             // Only the pointer moved: told now if it has not been for a
             // while, else when it is next its turn.
-            if now.duration_since(self.motion_told) >= MOTION_EVERY {
+            if now.duration_since(self.motion_told) >= every {
                 self.motion_told = now;
                 return true;
             }
-            self.motion_due.get_or_insert(self.motion_told + MOTION_EVERY);
+            self.motion_due.get_or_insert(self.motion_told + every);
         }
     }
 

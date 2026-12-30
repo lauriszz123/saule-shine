@@ -1093,7 +1093,7 @@ impl Input {
                 1.0
             };
             let by = crate::pointer::speed() * quickened;
-            self.move_by(dx * by, dy * by);
+            self.move_by((dx * by, dy * by), (dx, dy));
         }
         let d = &mut self.devices[device];
         let (Some(pad), Pointer::Touchpad { x, y }) = (&mut d.pad, d.pointer) else {
@@ -1116,7 +1116,8 @@ impl Input {
             // or as much of it as keeps the pad's own shape.
             let (wide, high) = ((x.1 - x.0) as f64, (y.1 - y.0) as f64);
             let reach = bounds.0.min(bounds.1 * wide / high) * speed;
-            self.move_by(moved.pointer.0 * reach, moved.pointer.1 * reach);
+            let by = (moved.pointer.0 * reach, moved.pointer.1 * reach);
+            self.move_by(by, by);
         }
         // Three fingers swept a computer's pad: the window manager's to
         // hear (Mission Control, as a Mac's), not a controller's.
@@ -1231,10 +1232,16 @@ impl Input {
         self.clamp();
     }
 
-    fn move_by(&mut self, dx: f64, dy: f64) {
+    /// Move the pointer `by`, the mouse itself having gone `raw`; held for
+    /// a window, it stays and the window hears of it.
+    fn move_by(&mut self, by: (f64, f64), raw: (f64, f64)) {
+        let (dx, dy) = by;
         // A mouse or a touchpad moved it: the pointer is shown again.
         if dx != 0.0 || dy != 0.0 {
             crate::pointer::set_touching(false);
+        }
+        if crate::pointer::held(by, raw) {
+            return;
         }
         self.pos.0 += dx;
         self.pos.1 += dy;
