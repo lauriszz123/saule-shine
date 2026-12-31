@@ -51,7 +51,7 @@ fn duplicate(fd: i64, func: &str) -> Result<OwnedFd, String> {
 
 impl Renderer {
     /// An image copied from `width` × `height` pixels in the shared memory
-    /// `fd`, rows `stride` bytes apart. Blank until the first `reload`.
+    /// `fd`, rows `stride` bytes apart, as they are now.
     pub(crate) fn new_image_from_memory(&mut self, fd: i64, w: i64, h: i64, stride: i64) -> Result<i64, String> {
         let func = "Graphics.newImageFromMemory";
         if stride < w * 4 {
@@ -69,6 +69,8 @@ impl Renderer {
         }
         let idx = self.canvas_index(handle, func)?;
         self.outside.insert(idx, Mapping { ptr, len, stride: stride as usize, _fd: fd });
+        // What is there already: it may never change again.
+        self.reload_pixels(handle, 0, 0, w, h)?;
         Ok(handle)
     }
 
@@ -151,5 +153,38 @@ impl Renderer {
         }
         self.show_shared_frame(idx, None, index as usize, true, true)
             .map_err(|_| format!("{func}: the image was not made from buffers"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn an_image_of_shared_memory_shows_what_is_there_already() {
+        // Two rows of two pixels, each row with four bytes past it.
+        let mut file = std::fs::File::from(memory());
+        for row in [[0xff00_0001u32, 0xff00_0002], [0xff00_0003, 0xff00_0004]] {
+            for pixel in row.iter().chain(&[0]) {
+                file.write_all(&pixel.to_le_bytes()).unwrap();
+            }
+        }
+        let mut gfx = Renderer::new(8, 8);
+        let handle = gfx.new_image_from_memory(file.as_raw_fd() as i64, 2, 2, 12).unwrap();
+        let idx = gfx.canvas_index(handle, "test").unwrap();
+        let drawn = |gfx: &Renderer| gfx.canvases[idx].value.as_ref().unwrap().buf.to_vec();
+        assert_eq!(drawn(&gfx), [0xff00_0001, 0xff00_0002, 0xff00_0003, 0xff00_0004]);
+    }
+
+    fn memory() -> OwnedFd {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a plain system call with a fixed name; its descriptor is
+        // taken over at once.
+        unsafe {
+            let fd = libc::memfd_create(c"shine-test".as_ptr(), 0);
+            assert!(fd >= 0);
+            OwnedFd::from_raw_fd(fd)
+        }
     }
 }
