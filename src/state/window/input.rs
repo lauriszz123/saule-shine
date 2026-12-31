@@ -24,6 +24,17 @@ impl Engine {
         (x * backing, y * backing)
     }
 
+    /// Where `button` (1 to 3) went `down` or came up, as [`Engine::mouse_pos`]
+    /// says it: where the pointer was then, not where it is by now.
+    fn button_pos(&self, button: i64, down: bool) -> (f64, f64) {
+        let slot = crate::pointer::slot(button as usize - 1);
+        let Some((x, y)) = self.backend.mouse_button_place(slot, down) else {
+            return self.mouse_pos();
+        };
+        let backing = self.backing_scale();
+        (x * backing, y * backing)
+    }
+
     /// Whether the pointer is over the window right now, as opposed to
     /// clamped to its edge.
     pub(crate) fn pointer_over_window(&self) -> bool {
@@ -168,6 +179,7 @@ impl Engine {
 
         for button in 1..=3 {
             if self.mouse.was_pressed(button) {
+                let (x, y) = self.button_pos(button, true);
                 self.events.push(Event::MousePressed { x, y, button });
 
                 // A second press close in time *and* place is a double-click.
@@ -191,6 +203,7 @@ impl Engine {
                 }
             }
             if self.mouse.was_released(button) {
+                let (x, y) = self.button_pos(button, false);
                 self.events.push(Event::MouseReleased { x, y, button });
             }
         }

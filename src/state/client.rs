@@ -154,6 +154,9 @@ impl Handler for Events<'_> {
                     && (1..=3).contains(&b)
                 {
                     input.buttons.set(b as usize - 1, boolean(down));
+                    if let Some(at) = input.pointer {
+                        input.buttons.placed(at);
+                    }
                 }
             }
             ("wheel", [dx, dy]) => {
@@ -704,6 +707,15 @@ impl Backend for Client {
 
     fn mouse_buttons(&self) -> [bool; 3] {
         self.input.buttons.shown()
+    }
+
+    fn mouse_button_place(&self, button: usize, down: bool) -> Option<(f64, f64)> {
+        let (w, h) = self.input.size;
+        let (x, y) = self.input.buttons.place(button, down)?;
+        Some((
+            x.clamp(0.0, w.saturating_sub(1) as f64),
+            y.clamp(0.0, h.saturating_sub(1) as f64),
+        ))
     }
 
     fn wheel(&self) -> (f64, f64) {

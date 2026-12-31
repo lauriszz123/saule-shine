@@ -863,6 +863,7 @@ impl Input {
                 self.pos = self.screen_point(i, due.at);
                 crate::pointer::set_touching(true);
                 self.buttons.set(0, true);
+                self.buttons.placed(self.pos);
                 if !due.held {
                     self.tap = Some((0, Instant::now() + TAP_HELD));
                 }
@@ -1019,7 +1020,14 @@ impl Input {
                 self.key(device, code, value)
             }
             // The end of one report (`SYN_REPORT`).
-            EV_SYN if code == 0 => self.report(device, at),
+            EV_SYN if code == 0 => {
+                self.report(device, at);
+                // A button went down or came up in it: there.
+                if self.buttons.unplaced() {
+                    self.apply_absolute(device);
+                    self.buttons.placed(self.pos);
+                }
+            }
             EV_REL => match code {
                 // Moved at the report's end, by how fast that was.
                 REL_X => self.devices[device].rel.0 += value,
@@ -1161,6 +1169,7 @@ impl Input {
     fn fingers_did(&mut self, device: usize, done: fingers::Report) {
         if done.release {
             self.buttons.set(0, false);
+            self.buttons.placed(self.pos);
         }
         if let Some(at) = done.to {
             self.pos = self.screen_point(device, at);

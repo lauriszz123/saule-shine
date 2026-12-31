@@ -187,6 +187,15 @@ pub(crate) fn buttons(mut buttons: [bool; 3]) -> [bool; 3] {
     buttons
 }
 
+/// Which of the device's buttons (0 to 2) the program's `button` is: see
+/// [`buttons`].
+pub(crate) fn slot(button: usize) -> usize {
+    match button {
+        0 | 1 if feel().swapped => 1 - button,
+        _ => button,
+    }
+}
+
 /// The wheel as the program should see it: faster or slower, and turned
 /// the other way for natural scrolling (the content follows the fingers).
 pub(crate) fn wheel((x, y): (f64, f64)) -> (f64, f64) {

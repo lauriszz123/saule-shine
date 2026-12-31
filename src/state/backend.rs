@@ -123,6 +123,13 @@ pub(crate) trait Backend {
     /// Left, right and middle button, held right now.
     fn mouse_buttons(&self) -> [bool; 3];
 
+    /// Where the pointer was as button 0, 1 or 2 last went `down` (or came
+    /// up), as `mouse_pos_clamped` says it: not where it has got to since.
+    /// `None` where that is not known.
+    fn mouse_button_place(&self, _button: usize, _down: bool) -> Option<(f64, f64)> {
+        None
+    }
+
     /// Wheel movement taken in by the last pump or present, in notches
     /// (`1.0` per click, positive `y` away from the user).
     fn wheel(&self) -> (f64, f64);

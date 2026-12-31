@@ -464,6 +464,10 @@ impl Backend for Console {
         self.input.buttons.shown()
     }
 
+    fn mouse_button_place(&self, button: usize, down: bool) -> Option<(f64, f64)> {
+        self.input.buttons.place(button, down)
+    }
+
     fn wheel(&self) -> (f64, f64) {
         self.input.wheel
     }

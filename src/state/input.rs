@@ -108,9 +108,15 @@ pub(crate) struct Buttons {
     shown: [bool; 3],
     /// Whether each has changed since the last look.
     changed: [bool; 3],
-    /// The levels still to be shown, oldest first.
-    waiting: [std::collections::VecDeque<bool>; 3],
+    /// The levels still to be shown, oldest first, and where the pointer
+    /// was for each.
+    waiting: [std::collections::VecDeque<(bool, Option<Place>)>; 3],
+    /// Where the pointer was when each was last let go of and pressed.
+    places: [[Option<Place>; 2]; 3],
 }
+
+/// A point on the screen or in the window, in the backend's units.
+type Place = (f64, f64);
 
 impl Buttons {
     /// The button is now `down`.
@@ -118,16 +124,45 @@ impl Buttons {
         let Some(waiting) = self.waiting.get_mut(button) else {
             return;
         };
-        let latest = waiting.back().copied().unwrap_or(self.shown[button]);
+        let latest = waiting.back().map_or(self.shown[button], |&(down, _)| down);
         if latest == down {
             return;
         }
         if self.changed[button] || !waiting.is_empty() {
-            waiting.push_back(down);
+            waiting.push_back((down, None));
         } else {
             self.shown[button] = down;
             self.changed[button] = true;
+            self.places[button][usize::from(down)] = None;
         }
+    }
+
+    /// The changes since this was last called were made with the pointer at
+    /// `at`. Said where it is known, at the end of a device's report: a
+    /// frame can take longer than it takes to press and move on, and a press
+    /// put where the pointer had got to by its end missed what was pressed.
+    pub(crate) fn placed(&mut self, at: Place) {
+        for button in 0..3 {
+            if self.changed[button] {
+                self.places[button][usize::from(self.shown[button])].get_or_insert(at);
+            }
+            for (_, place) in &mut self.waiting[button] {
+                place.get_or_insert(at);
+            }
+        }
+    }
+
+    /// Whether a change is still without its place.
+    pub(crate) fn unplaced(&self) -> bool {
+        (0..3).any(|button| {
+            self.changed[button] && self.places[button][usize::from(self.shown[button])].is_none()
+                || self.waiting[button].iter().any(|(_, place)| place.is_none())
+        })
+    }
+
+    /// Where the pointer was as `button` last went `down`, or came up.
+    pub(crate) fn place(&self, button: usize, down: bool) -> Option<Place> {
+        self.places.get(button)?[usize::from(down)]
     }
 
     /// A look has been taken: what was waiting may show, one change a
@@ -135,9 +170,10 @@ impl Buttons {
     pub(crate) fn next(&mut self) {
         for button in 0..3 {
             self.changed[button] = false;
-            if let Some(down) = self.waiting[button].pop_front() {
+            if let Some((down, place)) = self.waiting[button].pop_front() {
                 self.shown[button] = down;
                 self.changed[button] = true;
+                self.places[button][usize::from(down)] = place;
             }
         }
     }
@@ -170,6 +206,30 @@ mod button_tests {
         assert_eq!(buttons.shown(), [false, false, false]);
         buttons.next();
         assert_eq!(buttons.shown(), [false, false, false]);
+    }
+
+    #[test]
+    fn a_press_stays_where_it_was_made_as_the_pointer_goes_on() {
+        let mut buttons = Buttons::default();
+        buttons.next();
+        // Pressed at the title bar, moved, let go of further down, all
+        // before the next look.
+        buttons.set(0, true);
+        assert!(buttons.unplaced());
+        buttons.placed((900.0, 125.0));
+        buttons.placed((900.0, 300.0));
+        buttons.set(0, false);
+        buttons.placed((900.0, 500.0));
+        assert!(!buttons.unplaced());
+        assert_eq!(buttons.shown(), [true, false, false]);
+        assert_eq!(buttons.place(0, true), Some((900.0, 125.0)));
+        buttons.next();
+        assert_eq!(buttons.shown(), [false, false, false]);
+        assert_eq!(buttons.place(0, false), Some((900.0, 500.0)));
+        // The next press is not where the last one was.
+        buttons.next();
+        buttons.set(0, true);
+        assert_eq!(buttons.place(0, true), None);
     }
 
     #[test]
