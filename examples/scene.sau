@@ -1,0 +1,168 @@
+-- A 3D scene in a window: shapes, materials, a sun and a spot with soft
+-- shadows, a screen that shows a canvas, and glass.
+--
+--     saule run examples/scene.sau
+--
+-- Drag to look around, wheel to come closer. With SHOT=picture.png, one
+-- picture is written and no window waits.
+from shine import Window, Graphics, Mouse, Timer, Canvas
+from shine import Scene, Node, Mesh, Material3D, Texture3D, Camera, Light
+
+local WIDTH: integer = 1280
+local HEIGHT: integer = 720
+
+Window.create(WIDTH, HEIGHT, "Shine 3D")
+
+local problem: string? = Scene.getProblem()
+if problem != nil then
+	println("No 3D here: " .. problem!)
+	Os.exit(1)
+end
+
+local scene: Scene = Scene()
+scene.setBackground(0xFFB9C7D6)
+scene.setAmbient(0xFFAFC0D8, 0xFF8A7B6C, 0.55)
+
+-- A wooden floor, its boards drawn into a canvas and repeated.
+fn boards() -> Texture3D
+	local canvas: Canvas = Graphics.newCanvas(256, 256)
+	canvas.renderTo(fn()
+		local i: integer = 0
+		while i < 4 do
+			local shade: float = 0.05 * ((i * 7) % 4) as float
+			Graphics.setColor(0.62 - shade, 0.43 - shade, 0.27 - shade)
+			Graphics.rectangle("fill", 0.0, (i * 64) as float, 256.0, 64.0)
+			Graphics.setColor(0.25, 0.16, 0.1)
+			Graphics.rectangle("fill", 0.0, (i * 64) as float, 256.0, 1.5)
+			Graphics.rectangle("fill", ((i * 97) % 256) as float, (i * 64) as float, 1.5, 64.0)
+			i = i + 1
+		end
+		Graphics.setColor(1.0, 1.0, 1.0)
+	end)
+	return Texture3D.fromBytes(canvas.getBytes("rgb"), 256, 256, "rgb")
+end
+
+local wood: Material3D = Material3D(0xFFFFFFFF, 0.55)
+wood.setTexture(boards())
+wood.setUvScale(6.0, 6.0)
+scene.add(Mesh.plane(4.0, 4.0), wood)
+
+local wall: Node = scene.add(Mesh.box(4.0, 1.6, 0.05), Material3D(0xFFE8E2D6, 0.9))
+wall.setPosition(0.0, 0.8, -1.0)
+
+-- Balls from polished to matt, plain above and metal below.
+local ball: Mesh = Mesh.sphere(0.07, 48)
+local i: integer = 0
+while i < 6 do
+	local rough: float = 0.05 + (i as float) * 0.18
+	local x: float = -0.75 + (i as float) * 0.18
+	scene.add(ball, Material3D(0xFFC03A2B, rough)).setPosition(x, 0.07, 0.25)
+	scene.add(ball, Material3D(0xFFE0B050, rough, 1.0)).setPosition(x, 0.07, 0.0)
+	i = i + 1
+end
+
+-- A table of round boxes and cylinders, small things on it.
+local white: Material3D = Material3D(0xFFF2F0EC, 0.4)
+local desk: Node = scene.add()
+desk.setPosition(0.7, 0.0, -0.35)
+local top: Node = scene.add(Mesh.roundBox(0.9, 0.04, 0.6, 0.012), white)
+top.setParent(desk)
+top.setPosition(0.0, 0.42, 0.0)
+local leg: Mesh = Mesh.cylinder(0.02, 0.4)
+for x in {-0.38, 0.38} do
+	for z in {-0.23, 0.23} do
+		local one: Node = scene.add(leg, white)
+		one.setParent(desk)
+		one.setPosition(x, 0.2, z)
+	end
+end
+local cube: Node = scene.add(Mesh.roundBox(0.045, 0.045, 0.045, 0.004), Material3D(0xFF2E6FD0, 0.35))
+cube.setParent(desk)
+cube.setPosition(-0.2, 0.4625, 0.1)
+cube.setTurn(0.0, 1.0, 0.0, 25.0)
+local pill: Node = scene.add(Mesh.capsule(0.03, 0.08), Material3D(0xFF3FA060, 0.3))
+pill.setParent(desk)
+pill.setPosition(-0.32, 0.51, -0.05)
+
+-- A screen: a canvas drawn anew each frame, giving off its own light.
+local picture: Canvas = Graphics.newCanvas(256, 144)
+local lit: Material3D = Material3D(0xFF000000, 0.2)
+lit.setGlow(0xFFFFFFFF)
+lit.setCanvas(picture)
+local housing: Node = scene.add(Mesh.roundBox(0.4, 0.24, 0.02, 0.008), Material3D(0xFF202225, 0.4))
+housing.setParent(desk)
+housing.setPosition(0.12, 0.58, -0.1)
+local screen: Node = scene.add(Mesh.box(0.384, 0.216, 0.002), lit)
+screen.setParent(housing)
+screen.setPosition(0.0, 0.0, 0.0102)
+
+local glass: Node = scene.add(Mesh.sphere(0.12, 48), Material3D(0x40A0D8FF, 0.05))
+glass.setPosition(0.1, 0.12, 0.55)
+
+-- Pins, one node for all of them.
+local pins: Node = scene.addInstances(Mesh.cylinder(0.012, 0.09, 24, 0.0), Material3D(0xFFE07020, 0.5), 60)
+local places: table<float> = {}
+i = 0
+while i < 60 do
+	local angle: float = (i as float) * 2.39996
+	local far: float = 0.03 * Math.sqrt(i as float)
+	for v in {-1.2 + far * Math.cos(angle), 0.045, -0.2 + far * Math.sin(angle), 0.0, 0.0, 0.0, 1.0} do
+		Table.insert(places, v)
+	end
+	i = i + 1
+end
+pins.setInstances(places)
+
+local sun: Light = scene.addLight(Light.sun(0.6, 0.9, 0.7, 0xFFFFF1DC, 0.85))
+sun.setShadow(true)
+local lamp: Light = scene.addLight(Light.spot(-0.9, 1.3, 0.4, 0.2, -1.0, -0.5, 70.0, 4.0, 0xFFFFC890, 0.9))
+lamp.setShadow(true)
+
+local camera: Camera = Camera.perspective(40.0, 0.02, 30.0)
+local view: Canvas = Graphics.newCanvas(WIDTH, HEIGHT)
+local around: float = 0.25
+local high: float = 0.5
+local away: float = 2.3
+
+fn show(time: float) -> nil
+	picture.renderTo(fn()
+		Graphics.clear(0.02, 0.05, 0.09)
+		local k: integer = 0
+		while k < 16 do
+			local h: float = 40.0 + 30.0 * Math.sin(time * 2.0 + (k as float) * 0.5)
+			Graphics.setColor(0.2, 0.5 + h / 150.0, 0.9)
+			Graphics.rectangle("fill", 10.0 + (k as float) * 15.0, 134.0 - h, 11.0, h, 3.0, 3.0)
+			k = k + 1
+		end
+		Graphics.setColor(1.0, 1.0, 1.0)
+		Graphics.print("Shine 3D", 10.0, 8.0)
+	end)
+	camera.lookAt(
+		away * Math.cos(high) * Math.sin(around), 0.25 + away * Math.sin(high), away * Math.cos(high) * Math.cos(around),
+		0.0, 0.25, 0.0
+	)
+	scene.render(camera, view)
+	Graphics.draw(view, 0.0, 0.0)
+end
+
+local shot: string? = Os.getenv("SHOT")
+if shot != nil then
+	show(1.0)
+	Graphics.captureScreenshot(shot!)
+	Os.exit(0)
+end
+
+local lastX: float = 0.0
+local lastY: float = 0.0
+while Window.isOpen() do
+	Window.pollEvents()
+	local x: float, y: float = Mouse.getPosition()
+	if Mouse.isDown(1) then
+		around = around - (x - lastX) * 0.006
+		high = Math.max(0.02, Math.min(1.5, high + (y - lastY) * 0.006))
+	end
+	lastX = x
+	lastY = y
+	show(Timer.getTime())
+	Graphics.present()
+end

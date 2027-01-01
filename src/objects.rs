@@ -135,6 +135,19 @@ impl Image {
         state::draw(|gfx| gfx.replace_pixels(self.handle, other.handle))?
     }
 
+    /// Replace every pixel at once with `bytes`, rows from the top:
+    /// `"gray"`, `"rgb"` or `"rgba"`, one, three or four bytes a pixel, and
+    /// exactly as many as the image has. For a picture the program works
+    /// out itself every frame.
+    pub fn set_bytes(&self, bytes: SBytes, format: &str) -> Result<(), String> {
+        state::draw(|gfx| gfx.set_bytes(self.handle, bytes.as_slice(), format, "Image.setBytes"))?
+    }
+
+    /// Every pixel at once, as `setBytes` takes them.
+    pub fn get_bytes(&self, format: &str) -> Result<SBytes, String> {
+        state::draw(|gfx| gfx.get_bytes(self.handle, format, "Image.getBytes"))?.map(SBytes::new)
+    }
+
     // --- Pixels kept outside ------------------------------------------------
 
     /// Copy the `w × h` rectangle at `x, y` again from the memory the
@@ -203,6 +216,12 @@ impl Canvas {
         let outcome = f.call(&[]);
         state::draw(|gfx| gfx.set_canvas(Some(previous)))??;
         outcome.map(|_| ())
+    }
+
+    /// Every pixel at once, rows from the top: `"gray"`, `"rgb"` or
+    /// `"rgba"`, one, three or four bytes a pixel.
+    pub fn get_bytes(&self, format: &str) -> Result<SBytes, String> {
+        state::draw(|gfx| gfx.get_bytes(self.handle, format, "Canvas.getBytes"))?.map(SBytes::new)
     }
 
     /// Write the canvas's pixels to `path` as a PNG.

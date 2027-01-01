@@ -41,11 +41,14 @@ functions annotated with `#[saule_export]`, and the package is declared with
 | `Devices`  | `list`: the input devices of the machine — see below      |
 | `Timer`    | `getTime`, `getDelta`, `getFPS`, `sleep`                   |
 | `Clipboard`| `get`, `set`, `hasText`                                   |
+| `Audio`, `SoundQueue` | sounds from files, made in the program, or handed over while they play — see below |
+| `Scene`, `Node`, `Mesh`, `Material3D`, `Texture3D`, `Camera`, `Light` | 3D, drawn into a `Canvas` — see [3D](#3d) |
 | `Headless` | made-up input and time for a window with no screen — see below |
 
 Windowing uses `minifb` (X11-only on Linux, to stay compatible with WSLg).
-Everything is drawn by a software rasterizer in `raster.rs` — there is no GPU
-involved — with 4× sub-scanline antialiasing and nonzero-winding polygon fills.
+Drawing goes through OpenGL where there is a GPU, and otherwise through a
+software rasterizer in `raster.rs`, with 4× sub-scanline antialiasing and
+nonzero-winding polygon fills; the two draw the same.
 
 ## How the crate is laid out
 
@@ -57,6 +60,8 @@ Two halves, deliberately:
   buffers.
 - **`state/`** owns what genuinely needs a window: opening one, pumping its
   queue, latching input, and pacing the frame.
+- **`scene/`** is 3D: scenes, their nodes, meshes, materials, lights and
+  cameras, and the pass that draws one into a canvas (see [3D](#3d)).
 - **`gpu/`** puts frames on the window through OpenGL (ES 2.0, or desktop 2.1)
   where the machine has a GPU, and falls back to X11 shared memory or minifb
   where it hasn't. Drawing moves onto the GPU step by step:
@@ -101,8 +106,8 @@ again allocates zero times. There is a test asserting exactly that.
 ## The `Graphics` API
 
 A trimmed take on Love2D's `love.graphics`, keeping the parts that matter for
-building user interfaces and dropping the 3D pipeline, meshes, particles and
-video.
+building user interfaces and dropping meshes and video. For three dimensions
+there is a scene, not a transform: see [3D](#3d).
 
 **Frame** — `clear([r,g,b,a])`, `present()`
 
@@ -174,7 +179,11 @@ loads, reporting failure as `nil` instead of raising
 - Drawable handles are **tagged**, not bare indices. A released handle, or one
   left over from a previous `Window.create`, reports an error instead of
   silently addressing whatever has since taken its slot.
-- **Not implemented**: shaders (no GPU), formats other than PNG, and
+- `canvas.getBytes(format)` and `image.getBytes(format)` hand over every
+  pixel at once as `bytes`, rows from the top, `"gray"`, `"rgb"` or `"rgba"`;
+  `image.setBytes(bytes, format)` replaces every pixel the same way, for a
+  picture worked out in the program each frame.
+- **Not implemented**: formats other than PNG and JPEG, and
   `newImageFont` / `newText`.
 
 ## Resources have to be released
@@ -350,6 +359,63 @@ down through smaller images and back up, and drawn back.
 `Graphics.getShaderProblem()` says why: the processor is drawing, or the
 graphics chip's own complaint about the source. A program draws without
 the effect then.
+
+### 3D
+
+A `Scene` is a tree of nodes with meshes and materials, and lights;
+`scene.render(camera, canvas)` draws it into an ordinary `Canvas`, which is
+then drawn, captured or read like any other:
+
+```saule
+local scene: Scene = Scene()
+scene.add(Mesh.plane(4.0, 4.0), Material3D(0xFFB08A60, 0.6))
+local ball: Node = scene.add(Mesh.sphere(0.2), Material3D(0xFFC03A2B, 0.3))
+ball.setPosition(0.0, 0.2, 0.0)
+scene.addLight(Light.sun(0.5, 1.0, 0.4)).setShadow(true)
+
+local camera: Camera = Camera.perspective(45.0, 0.05, 50.0)
+camera.lookAt(1.0, 0.8, 1.6,  0.0, 0.1, 0.0)
+scene.render(camera, canvas)
+Graphics.draw(canvas, 0.0, 0.0)
+```
+
+`examples/scene.sau` is a larger one. Metres, right-handed, +Y up; turns are
+quaternions (x, y, z, w); a camera looks down its own -Z; colours are
+`0xAARRGGBB`.
+
+- **Shapes** — `Mesh.box`, `roundBox`, `sphere`, `cylinder` (a cone too),
+  `capsule`, `plane`, `fromTables`; `scene.load("model.glb")` for glTF, its
+  nodes found by name (`node.find("wheel")`). No animations or skins.
+- **Nodes** — `setPosition`, `setRotation`, `setTurn`, `setScale`,
+  `setParent`, `setVisible`, `setLayer`, `setTint`; `scene.setPoses(nodes,
+  values)` places many at once, seven numbers each. Equal meshes in equal
+  materials are drawn together without being asked; `scene.addInstances` is
+  for thousands.
+- **Materials** — `Material3D(colour, roughness, metalness)`, textures
+  (`setTexture`, `setNormalTexture`, `setRoughMetalTexture`), a canvas or
+  image as it is right now (`setCanvas`, `setImage`), `setGlow`, glass (an
+  alpha under `0xFF`), holes (`setCutoff`), `Material3D.unlit`.
+- **Lights** — one `Light.sun`, up to eight of `Light.point` and
+  `Light.spot` in a view, and `scene.setAmbient`. The sun and up to four
+  spots throw soft shadows (`setShadow`); `setSoftness` is how wide their
+  edge is in metres. An edge much wider than the thing that throws it shows
+  faint streaks at its foot: a few millimetres suit a view of small things.
+- **Cameras** — `Camera.perspective`, `orthographic`, or `measured` from a
+  real one's focal lengths, with `setDistortion` for its lens; `attachTo` a
+  node; `project` and `getRay` between the scene and a pixel.
+
+It takes OpenGL ES 3.0 or OpenGL 3.3. Where Shine itself draws on the CPU,
+scenes are drawn on a device of their own if there is any (on Linux: Mesa's
+software renderer too) and read back. Where there is none, `render` gives
+`false` and `Scene.getProblem()` says why. A program with no scenes makes
+nothing for them. How it is done: [docs/gpu.md](docs/gpu.md#3d-scenes).
+
+### Sound made as it plays
+
+`SoundQueue(rate, channels)` takes sound a block at a time:
+`queue.push(bytes)` (16-bit, or `"f32"`) or `queue.pushSamples(table)`
+whenever `queue.getQueued()`, in seconds, runs low. It plays on in silence
+when it runs dry, and `getGaps()` counts how often it did.
 
 ### Scale
 

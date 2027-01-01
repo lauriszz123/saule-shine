@@ -22,6 +22,11 @@ use crate::raster::BlendMode;
 /// which atlas (1: the pictures').
 const FLOATS: usize = 9;
 
+/// Floats more a vertex, in a run with rounded shapes in it: the corner's
+/// place from the shape's centre and how far down its two edges reach (4),
+/// and the measures of its outer edge (4) and its inner (4).
+const ROUND_FLOATS: usize = 12;
+
 /// The most squares in one draw: their corners are numbered in sixteen
 /// bits (`Device::squares`). A run longer than this is drawn in parts.
 ///
@@ -43,6 +48,18 @@ pub(crate) struct Batch {
     /// Whether there are pictures in the run.
     pictures: bool,
     vertices: Vec<f32>,
+    /// What rounded shapes' vertices carry besides ([`ROUND_FLOATS`] for
+    /// each vertex of the run, zeroes for the other shapes'); empty while
+    /// there are none in the run.
+    rounds: Vec<f32>,
+}
+
+impl Batch {
+    /// Forget the shapes gathered, keeping the room they took.
+    fn clear(&mut self) {
+        self.vertices.clear();
+        self.rounds.clear();
+    }
 }
 
 pub(crate) type Pending = RefCell<Batch>;
@@ -60,6 +77,9 @@ pub(crate) enum Texels {
     /// reads, and how far each pixel along and down moves that (one texel
     /// at its own size, none along a side stretched from one row).
     Picture { u: f32, v: f32, du: f32, dv: f32 },
+    /// No texel: a rounded rectangle, its coverage worked out at each pixel
+    /// from its measures (`gpu::RoundEdges`).
+    Round(super::RoundEdges),
 }
 
 /// One square for the batch: the pixels it covers, its colour (straight
@@ -95,7 +115,9 @@ pub(crate) fn add(dst: &Texture, blend: BlendMode, quad: &Quad) -> bool {
     let hard = if same { hard } else { quad.hard };
     let picture = matches!(quad.texels, Texels::Picture { .. });
     let pictures = picture || (same && dev.batch.borrow().pictures);
-    let key = BatchKey { mode: super::fill_mode(blend), hard: hard.unwrap_or(false), pictures };
+    let round = matches!(quad.texels, Texels::Round(_));
+    let rounds = round || (same && !dev.batch.borrow().rounds.is_empty());
+    let key = BatchKey { mode: super::fill_mode(blend), hard: hard.unwrap_or(false), pictures, rounds };
     if dev.fill_batch_program(key).is_none() {
         return false;
     }
@@ -115,6 +137,11 @@ pub(crate) fn add(dst: &Texture, blend: BlendMode, quad: &Quad) -> bool {
     let mut batch = dev.batch.borrow_mut();
     batch.hard = hard;
     batch.pictures = pictures;
+    if rounds {
+        // The first rounded shape of a run: those before it have no measures.
+        let vertices = batch.vertices.len() / FLOATS;
+        batch.rounds.resize(vertices * ROUND_FLOATS, 0.0);
+    }
     let (x0, y0, x1, y1) = quad.area;
     let [r, g, b, a] = quad.colour;
     for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
@@ -122,6 +149,7 @@ pub(crate) fn add(dst: &Texture, blend: BlendMode, quad: &Quad) -> bool {
             Texels::One(u, v) => (u, v),
             Texels::From(u, v) => (u + (x - x0), v + (y - y0)),
             Texels::Picture { u, v, du, dv } => (u + (x - x0) * du, v + (y - y0) * dv),
+            Texels::Round(_) => (0.0, 0.0),
         };
         // Red and blue swapped, as the textures hold them.
         batch.vertices.extend_from_slice(&[
@@ -133,8 +161,27 @@ pub(crate) fn add(dst: &Texture, blend: BlendMode, quad: &Quad) -> bool {
             a,
             u * texel,
             v * texel,
-            if picture { 1.0 } else { 0.0 },
+            if round {
+                2.0
+            } else if picture {
+                1.0
+            } else {
+                0.0
+            },
         ]);
+        if let Texels::Round(edges) = &quad.texels {
+            let (cx, cy) = edges.centre;
+            batch.rounds.extend_from_slice(&[
+                (f64::from(x) - cx) as f32,
+                (f64::from(y) - cy) as f32,
+                edges.outer_down,
+                edges.inner_down,
+            ]);
+            batch.rounds.extend_from_slice(&edges.outer);
+            batch.rounds.extend_from_slice(&edges.inner);
+        } else if rounds {
+            batch.rounds.extend_from_slice(&[0.0; ROUND_FLOATS]);
+        }
     }
     true
 }
@@ -149,15 +196,16 @@ pub(crate) fn flush(dev: &Device) {
     if batch.vertices.is_empty() {
         return;
     }
+    let rounds = !batch.rounds.is_empty();
     let (Some((framebuffer, w, h)), Some(blend)) = (target, blend) else {
-        batch.vertices.clear();
+        batch.clear();
         return;
     };
     let gl = &dev.gl;
-    let key = BatchKey { mode: super::fill_mode(blend), hard: hard.unwrap_or(false), pictures };
+    let key = BatchKey { mode: super::fill_mode(blend), hard: hard.unwrap_or(false), pictures, rounds };
     // Made when the run was begun (`add`), which said so if it couldn't be.
     let Some(p) = dev.fill_batch_program(key) else {
-        batch.vertices.clear();
+        batch.clear();
         return;
     };
     // What the run's shapes and pictures were placed in the atlases as,
@@ -167,6 +215,12 @@ pub(crate) fn flush(dev: &Device) {
         dev.pictures.borrow_mut().commit(gl);
     }
     let shapes = dev.shapes.borrow();
+    // The rounded shapes' measures go up behind the vertices, in one piece.
+    let floats = batch.vertices.len();
+    if rounds {
+        let Batch { vertices, rounds, .. } = &mut *batch;
+        vertices.extend_from_slice(rounds);
+    }
     // SAFETY: GL calls on the device's current context; the framebuffer is
     // the target's, which can't be gone (a texture flushes before it goes).
     unsafe {
@@ -183,19 +237,27 @@ pub(crate) fn flush(dev: &Device) {
         }
         gl.active_texture(glow::TEXTURE0);
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(dev.stream));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&batch.vertices), glow::STREAM_DRAW);
+        super::stream(gl, glow::ARRAY_BUFFER, bytes_of(&batch.vertices));
         let stride = (FLOATS * 4) as i32;
         for (location, size, offset) in [(0, 2, 0), (1, 4, 2), (2, 3, 6)] {
             gl.enable_vertex_attrib_array(location);
             gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset * 4);
         }
-        let squares = batch.vertices.len() / FLOATS / 4;
+        if rounds {
+            let stride = (ROUND_FLOATS * 4) as i32;
+            for (location, offset) in [(3, 0), (4, 4), (5, 8)] {
+                gl.enable_vertex_attrib_array(location);
+                let at = (floats * 4) as i32 + offset * 4;
+                gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, at);
+            }
+        }
+        let squares = floats / FLOATS / 4;
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(dev.squares));
         gl.draw_elements(glow::TRIANGLES, (squares * 6) as i32, glow::UNSIGNED_SHORT, 0);
-        for location in 1..3 {
+        for location in 1..if rounds { 6 } else { 3 } {
             gl.disable_vertex_attrib_array(location);
         }
     }
-    crate::trace::batched((batch.vertices.len() / FLOATS / 4) as u32);
-    batch.vertices.clear();
+    crate::trace::batched((floats / FLOATS / 4) as u32);
+    batch.clear();
 }

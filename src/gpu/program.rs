@@ -471,6 +471,23 @@ pub(crate) struct ShapeKey {
     pub(crate) edges: bool,
 }
 
+/// How much of a pixel a rounded rectangle's edge covers: what the shape
+/// shader and the batch's both work a rounded shape out with (`ACROSS` in
+/// their sources).
+const ACROSS: &str = "
+            // How much of the pixel the edge `e` (reaching `down`) covers along
+            // each of four sub-rows `dy` from the centre, 0 to 1: the filler's
+            // own count (`raster::fill_round`), the exact span across at each
+            // sub-row, `near` and `far` the pixel's sides from the centre's
+            // column, folded to one side.
+            vec4 across(vec4 dy, float near, float far, vec4 e, float down) {
+                vec4 t = clamp(dy * e.z - e.w, 0.0, 1.0);
+                vec4 u = max(1.0 - t * t, 0.000001);
+                vec4 reach = e.x + e.y * u * inversesqrt(u);
+                vec4 covered = clamp(min(vec4(far), reach) + min(vec4(-near), reach), 0.0, 1.0);
+                return covered * step(dy, vec4(down));
+            }";
+
 impl ShapeProgram {
     pub(crate) unsafe fn new(gl: &glow::Context, es: bool, key: ShapeKey, most_edges: usize) -> Result<ShapeProgram, String> {
         // The square becomes the box of pixels to fill (`area`).
@@ -508,18 +525,7 @@ impl ShapeProgram {
             uniform vec4 roundOuter;
             uniform vec4 roundInner;
 
-            // How much of the pixel the edge `e` (reaching `down`) covers along
-            // each of four sub-rows `dy` from the centre, 0 to 1: the filler's
-            // own count (`raster::fill_round`), the exact span across at each
-            // sub-row, `near` and `far` the pixel's sides from the centre's
-            // column, folded to one side.
-            vec4 across(vec4 dy, float near, float far, vec4 e, float down) {
-                vec4 t = clamp(dy * e.z - e.w, 0.0, 1.0);
-                vec4 u = max(1.0 - t * t, 0.000001);
-                vec4 reach = e.x + e.y * u * inversesqrt(u);
-                vec4 covered = clamp(min(vec4(far), reach) + min(vec4(-near), reach), 0.0, 1.0);
-                return covered * step(dy, vec4(down));
-            }
+ACROSS
             #endif
 
             #ifdef EDGES
@@ -710,7 +716,8 @@ impl ShapeProgram {
         }
         // SAFETY: the caller's context is current.
         unsafe {
-            let program = link_variant(gl, es, &defines, vertex, fragment, &[])?;
+            let fragment = fragment.replace("ACROSS", ACROSS);
+            let program = link_variant(gl, es, &defines, vertex, &fragment, &[])?;
             gl.use_program(Some(program));
             gl.uniform_1_i32(uniform(gl, program, "mask").as_ref(), 1);
             Ok(ShapeProgram {
@@ -875,6 +882,9 @@ pub(crate) struct BatchKey {
     /// Pictures among the shapes, from the atlas of them: a second texture
     /// read a pixel, which a run without any does not pay for.
     pub(crate) pictures: bool,
+    /// Rounded rectangles among the shapes, their coverage worked out from
+    /// the measures their vertices carry (see `gpu::batches_rounds`).
+    pub(crate) rounds: bool,
 }
 
 impl FillBatchProgram {
@@ -890,7 +900,20 @@ impl FillBatchProgram {
             attribute vec3 uvIn;
             varying vec4 colour;
             varying vec3 uv;
+            #ifdef ROUNDS
+            attribute vec4 placeIn;
+            attribute vec4 outerIn;
+            attribute vec4 innerIn;
+            varying vec4 place;
+            varying vec4 outer;
+            varying vec4 inner;
+            #endif
             void main() {
+            #ifdef ROUNDS
+                place = placeIn;
+                outer = outerIn;
+                inner = innerIn;
+            #endif
                 colour = colourIn;
                 uv = uvIn;
                 gl_Position = vec4(position, 0.0, 1.0);
@@ -899,21 +922,46 @@ impl FillBatchProgram {
             uniform sampler2D shapes;
             uniform sampler2D pictures;
             varying vec4 colour;
-            // Where in the atlas, and (third) whether it is the pictures'.
+            // Where in the atlas, and (third) whether it is the pictures' (1)
+            // or neither's, a rounded shape (2).
             varying vec3 uv;
+            #ifdef ROUNDS
+            // The pixel's middle from the shape's centre, how far down its
+            // outer and inner edges reach, and the two edges' measures.
+            varying vec4 place;
+            varying vec4 outer;
+            varying vec4 inner;
+            ACROSS
+            #endif
 
             void main() {
                 float c = texture2D(shapes, uv.xy).r;
+            #ifdef ROUNDS
+                if (uv.z > 1.5) {
+                    vec4 dy = abs(place.y + vec4(-0.375, -0.125, 0.125, 0.375));
+                    float a = abs(place.x);
+                    vec4 covered = across(dy, a - 0.5, a + 0.5, outer, place.z);
+                    if (place.w >= 0.0) {
+                        covered -= across(dy, a - 0.5, a + 0.5, inner, place.w);
+                    }
+                    c = dot(covered, vec4(0.25));
+                }
+            #endif
             #ifdef HARD
                 c = step(0.5, c);
             #endif
                 float sa = colour.a * c;
             #ifdef PICTURES
+            #ifdef ROUNDS
+            #define WHICH (uv.z > 0.5 && uv.z < 1.5 ? 1.0 : 0.0)
+            #else
+            #define WHICH uv.z
+            #endif
                 // A picture: its own colour, tinted. Only in the alpha mode,
                 // where what the blend stage is given is the colour and how
                 // much of it, for a shape and a picture alike.
                 vec4 picture = texture2D(pictures, uv.xy) * colour;
-                shineColour = mix(vec4(colour.rgb, sa), picture, uv.z);
+                shineColour = mix(vec4(colour.rgb, sa), picture, WHICH);
             #elif MODE == 0
                 shineColour = vec4(colour.rgb, sa);
             #elif MODE == 3
@@ -929,10 +977,21 @@ impl FillBatchProgram {
         if key.pictures {
             defines.push_str("#define PICTURES\n");
         }
+        // Both parts of the shader have this one.
+        let (vertex, fragment, attributes) = if key.rounds {
+            let on = "#define ROUNDS\n";
+            (
+                format!("{on}{vertex}"),
+                format!("{on}{}", fragment.replace("ACROSS", ACROSS)),
+                &["position", "colourIn", "uvIn", "placeIn", "outerIn", "innerIn"][..],
+            )
+        } else {
+            (vertex.to_string(), fragment.replace("ACROSS", ""), &["position", "colourIn", "uvIn"][..])
+        };
         // SAFETY: the caller's context is current.
         unsafe {
             let program =
-                link_variant(gl, es, &defines, vertex, fragment, &["position", "colourIn", "uvIn"])?;
+                link_variant(gl, es, &defines, &vertex, &fragment, attributes)?;
             gl.use_program(Some(program));
             gl.uniform_1_i32(uniform(gl, program, "shapes").as_ref(), 1);
             gl.uniform_1_i32(uniform(gl, program, "pictures").as_ref(), 2);

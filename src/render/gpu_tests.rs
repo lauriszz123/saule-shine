@@ -711,14 +711,25 @@ fn stripes(r: &mut Renderer) -> Result<(), String> {
 
 #[test]
 fn the_gpu_draws_what_the_cpu_draws() {
+    // Rounded shapes gathered with the rest, and drawn one at a time: which
+    // it is goes by the chip, and both are to look the same on any.
+    for batch_rounds in [true, false] {
+        the_gpu_and_the_cpu(batch_rounds);
+    }
+}
+
+fn the_gpu_and_the_cpu(batch_rounds: bool) {
     let device = match Device::headless() {
-        Ok(device) => Rc::new(device),
+        Ok(mut device) => {
+            device.batch_rounds = batch_rounds;
+            Rc::new(device)
+        }
         Err(e) => {
             eprintln!("skipped: no GPU to compare with ({e})");
             return;
         }
     };
-    eprintln!("comparing with {}", device.description);
+    eprintln!("comparing with {}, rounded shapes gathered: {batch_rounds}", device.description);
 
     let mut failures = Vec::new();
     for (name, scene) in SCENES {

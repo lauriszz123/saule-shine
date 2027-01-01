@@ -64,6 +64,15 @@ unicode-bidi = "0.3"
 png = "0.17"
 # Photographs: JPEG, decoded in pure Rust like PNG (`src/image.rs`).
 jpeg-decoder = { version = "0.3", default-features = false }
+# 3D models (`src/scene/model.rs`): glTF, read in pure Rust. Its own picture
+# decoding is left out, `src/image.rs` having one.
+gltf = { version = "1.4", default-features = false, features = [
+    "names",
+    "utils",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+] }
 # System clipboard for `Clipboard.get` / `Clipboard.set`. minifb has no
 # clipboard of its own. Default features are off so this stays pure Rust:
 # x11rb on Linux and windows-sys here, with no image-data or Wayland backends

@@ -105,6 +105,7 @@ impl Texture {
     pub(crate) fn upload(&self, buf: &[u32]) {
         super::batch::flush(&self.dev);
         let gl = &self.dev.gl;
+        super::hand_over(gl, self.w * self.h * 4);
         // SAFETY: GL calls on the current context; `buf` is the texture's
         // size (the caller's surface is).
         unsafe {
@@ -128,6 +129,7 @@ impl Texture {
     pub(crate) fn upload_bytes(&self, bytes: &[u8]) {
         super::batch::flush(&self.dev);
         let gl = &self.dev.gl;
+        super::hand_over(gl, self.w * self.h * 4);
         // SAFETY: GL calls on the current context; the caller passes a
         // frame of the texture's size, checked here.
         unsafe {
@@ -152,6 +154,7 @@ impl Texture {
     pub(crate) fn upload_rect(&self, bytes: &[u8], (x, y, w, h): (usize, usize, usize, usize)) {
         super::batch::flush(&self.dev);
         let gl = &self.dev.gl;
+        super::hand_over(gl, w * h * 4);
         // SAFETY: GL calls on the current context; the caller checked the
         // rectangle is inside the texture and `bytes` holds `w * h` pixels.
         unsafe {
@@ -173,6 +176,7 @@ impl Texture {
     /// Copy every pixel back into `buf`, which is the texture's size.
     pub(crate) fn read(&self, buf: &mut [u32]) {
         super::batch::flush(&self.dev);
+        super::hand_over(&self.dev.gl, self.w * self.h * 4);
         self.bind_target();
         let gl = &self.dev.gl;
         // SAFETY: GL calls on the current context, with this texture's
@@ -202,6 +206,7 @@ impl Texture {
             return self.read(buf);
         }
         super::batch::flush(&self.dev);
+        super::hand_over(&self.dev.gl, w * h * 4);
         self.bind_target();
         let gl = &self.dev.gl;
         // SAFETY: GL calls on the current context, with this texture's
@@ -227,6 +232,7 @@ impl Texture {
     /// at least `w * h * 4` of them: a frame an app hands over.
     pub(crate) fn read_bytes(&self, bytes: &mut [u8]) {
         super::batch::flush(&self.dev);
+        super::hand_over(&self.dev.gl, self.w * self.h * 4);
         self.bind_target();
         let gl = &self.dev.gl;
         // SAFETY: GL calls on the current context, with this texture's

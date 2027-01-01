@@ -35,7 +35,7 @@
 mod atlas;
 pub(crate) mod batch;
 mod device;
-pub(crate) use device::bytes_of;
+pub(crate) use device::{CUT, bytes_of, hand_over, small_ones_lock_up, stream};
 #[cfg(target_os = "linux")]
 pub(crate) mod dmabuf;
 #[cfg(target_os = "linux")]
@@ -149,6 +149,22 @@ pub(crate) fn batches_pictures(dev: &Device) -> bool {
         Ok("0") => false,
         Ok("1") => true,
         _ => !dev.description.contains(" i915 "),
+    }
+}
+
+/// Whether rounded rectangles in a flat colour are drawn among the shapes
+/// of a batch, their measures carried by its vertices, or each in a draw of
+/// its own. On WSL's D3D12 driver, where a draw that ends a batch costs a
+/// third of a millisecond: a hundred buttons were 30 ms, and are one draw.
+/// On Mesa's software renderer it is under half the time too. Not elsewhere,
+/// where it has not been measured: a draw is cheap on a chip with its own
+/// driver, and a run's plain rectangles pay for the longer shader.
+/// `SHINE_GPU_ROUNDS` `0` or `1` says which, on any chip.
+pub(crate) fn batches_rounds(description: &str) -> bool {
+    match std::env::var("SHINE_GPU_ROUNDS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => description.contains("D3D12") || software_renderer(description),
     }
 }
 
@@ -700,7 +716,8 @@ pub(crate) fn can_fill(blend: BlendMode) -> bool {
 }
 
 /// Fill `cover` onto `dst` with `fill`'s paint. A rectangle or a kept
-/// shape in a flat colour joins the batch (see `batch`); the rest are drawn
+/// shape in a flat colour joins the batch (see `batch`), and a rounded one
+/// where that is the quicker way ([`batches_rounds`]); the rest are drawn
 /// at once. `false`, with nothing drawn, on a GPU that cannot run the
 /// shader this one needs.
 pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
@@ -748,6 +765,18 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
     }
     let dev = &dst.dev;
     let gl = &dev.gl;
+    if let (Cover::Round(round), None, true) = (&cover, &fill.gradient, dev.batch_rounds) {
+        let Clip { x0, y0, x1, y1 } = fill.area;
+        let quad = batch::Quad {
+            area: (x0 as f32, y0 as f32, x1 as f32, y1 as f32),
+            colour: fill.colour,
+            texels: batch::Texels::Round(round_edges(round)),
+            hard: Some(!fill.antialias),
+        };
+        if batch::add(dst, fill.blend, &quad) {
+            return true;
+        }
+    }
     let Some(p) = dev.shape_program(ShapeKey {
         mode: fill_mode(fill.blend),
         from_mask: !matches!(cover, Cover::Rect(..) | Cover::Round(_) | Cover::Edges { .. }),
@@ -870,12 +899,21 @@ pub(crate) fn fill(dst: &Texture, fill: &Fill, cover: Cover) -> bool {
     true
 }
 
-/// The shape shader's uniforms for `round` (see its `across`): the sub-rows
-/// and the pixel's middle from the centre, how far down each edge reaches,
-/// and each edge's measures. Everything about the shape that does not
-/// change from pixel to pixel is worked out here, once.
-fn round_uniforms(round: &crate::raster::Round) -> [[f32; 4]; 4] {
-    let (cx, cy) = round.centre;
+/// A rounded rectangle's two edges, as the shaders take them (see
+/// `ShapeProgram`'s `across`): everything about the shape that does not
+/// change from pixel to pixel, worked out once.
+#[derive(Clone, Copy)]
+pub(crate) struct RoundEdges {
+    pub(crate) centre: (f64, f64),
+    /// How far down from the centre each edge reaches: below 0 where there
+    /// is no inner one.
+    pub(crate) outer_down: f32,
+    pub(crate) inner_down: f32,
+    pub(crate) outer: [f32; 4],
+    pub(crate) inner: [f32; 4],
+}
+
+fn round_edges(round: &crate::raster::Round) -> RoundEdges {
     let grow = round.line * 0.5;
     // An edge grown by `grow` all round: how far down it reaches (below 0
     // where it has no size), and across, as `raster::Round::reach` has it.
@@ -891,6 +929,14 @@ fn round_uniforms(round: &crate::raster::Round) -> [[f32; 4]; 4] {
     };
     let (outer_down, outer) = edge(grow);
     let (inner_down, inner) = if round.line > 0.0 { edge(-grow) } else { (-1.0, [0.0; 4]) };
+    RoundEdges { centre: round.centre, outer_down, inner_down, outer, inner }
+}
+
+/// The shape shader's uniforms for `round`: the sub-rows and the pixel's
+/// middle from the centre, how far down each edge reaches, and each edge's
+/// measures.
+fn round_uniforms(round: &crate::raster::Round) -> [[f32; 4]; 4] {
+    let RoundEdges { centre: (cx, cy), outer_down, inner_down, outer, inner } = round_edges(round);
     let rows = [0.125, 0.375, 0.625, 0.875].map(|s: f64| (s - cy) as f32);
     [rows, [(0.5 - cx) as f32, outer_down, inner_down, 0.0], outer, inner]
 }
@@ -957,6 +1003,7 @@ fn upload_mask(dev: &Device, (w, h): (usize, usize), bytes: &[u8]) -> (usize, us
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(None),
         );
+        hand_over(gl, w * h);
         // Rows of single bytes aren't four-aligned.
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.tex_sub_image_2d(
@@ -1088,11 +1135,7 @@ pub(crate) fn draw_glyphs(dst: &Texture, paint: &TextPaint, glyphs: &[GlyphDraw]
         begin(&exact_program);
         // SAFETY: as above.
         unsafe {
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                device::bytes_of(&exact),
-                glow::STREAM_DRAW,
-            );
+            stream(gl, glow::ARRAY_BUFFER, device::bytes_of(&exact));
             gl.draw_arrays(glow::TRIANGLES, 0, (exact.len() / 8) as i32);
         }
     }
@@ -1138,7 +1181,7 @@ pub(crate) fn draw_glyphs(dst: &Texture, paint: &TextPaint, glyphs: &[GlyphDraw]
         clip.apply(gl);
         // SAFETY: as above.
         unsafe {
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, device::bytes_of(&quad), glow::STREAM_DRAW);
+            stream(gl, glow::ARRAY_BUFFER, device::bytes_of(&quad));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
     }

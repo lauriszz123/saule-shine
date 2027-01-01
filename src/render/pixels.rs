@@ -13,7 +13,81 @@
 use super::*;
 use crate::raster::Surface;
 
+/// Bytes a pixel in the formats pixels are handed over in; an error naming
+/// `func` for any other.
+fn channels(format: &str, func: &str) -> Result<usize, String> {
+    match format {
+        "gray" => Ok(1),
+        "rgb" => Ok(3),
+        "rgba" => Ok(4),
+        _ => Err(format!("{func}: the format is \"gray\", \"rgb\" or \"rgba\", not {format:?}")),
+    }
+}
+
+/// Write `bytes`, rows from the top in `format`, over all of `into`.
+fn write_bytes(into: &mut Surface, bytes: &[u8], format: &str, func: &str) -> Result<(), String> {
+    let each = channels(format, func)?;
+    let (w, h) = (into.w, into.h);
+    if bytes.len() != w * h * each {
+        return Err(format!(
+            "{func}: {w} × {h} pixels of {format:?} are {} bytes, not {}",
+            w * h * each,
+            bytes.len()
+        ));
+    }
+    let pixels = into.buf.iter_mut().zip(bytes.chunks_exact(each));
+    match each {
+        1 => pixels.for_each(|(px, b)| *px = 0xFF00_0000 | (u32::from(b[0]) * 0x0001_0101)),
+        3 => pixels.for_each(|(px, b)| *px = u32::from_be_bytes([255, b[0], b[1], b[2]])),
+        _ => pixels.for_each(|(px, b)| *px = u32::from_be_bytes([b[3], b[0], b[1], b[2]])),
+    }
+    Ok(())
+}
+
+/// The pixels of `from` in `format`, rows from the top. Alpha is left out
+/// of `"gray"` and `"rgb"`, the colours as they are under it.
+fn read_bytes(from: &Surface, format: &str, func: &str) -> Result<Vec<u8>, String> {
+    let each = channels(format, func)?;
+    let mut out = vec![0u8; from.buf.len() * each];
+    let pixels = from.buf.iter().zip(out.chunks_exact_mut(each));
+    match each {
+        // How bright the eye finds each colour (Rec. 601, what cameras and
+        // JPEG go by), in whole numbers that add up to 65536.
+        1 => pixels.for_each(|(px, b)| {
+            let [_, r, g, bl] = px.to_be_bytes().map(u32::from);
+            b[0] = ((r * 19595 + g * 38470 + bl * 7471 + 32768) >> 16) as u8;
+        }),
+        3 => pixels.for_each(|(px, b)| b.copy_from_slice(&px.to_be_bytes()[1..])),
+        _ => pixels.for_each(|(px, b)| {
+            let [a, r, g, bl] = px.to_be_bytes();
+            b.copy_from_slice(&[r, g, bl, a]);
+        }),
+    }
+    Ok(out)
+}
+
+/// A picture `w` × `h` from its pixels' bytes.
+pub(crate) fn surface_from_bytes(bytes: &[u8], w: i64, h: i64, format: &str, func: &str) -> Result<Surface, String> {
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err(format!("{func}: width and height must be 1 to 16384"));
+    }
+    let mut surface = Surface::new(w as usize, h as usize);
+    write_bytes(&mut surface, bytes, format, func)?;
+    Ok(surface)
+}
+
 impl Renderer {
+    /// Every pixel of a canvas or image, `func` being who asks.
+    pub(crate) fn get_bytes(&mut self, handle: i64, format: &str, func: &str) -> Result<Vec<u8>, String> {
+        channels(format, func)?;
+        read_bytes(self.pixels(handle, func)?, format, func)
+    }
+
+    /// Replace every pixel of an image.
+    pub(crate) fn set_bytes(&mut self, handle: i64, bytes: &[u8], format: &str, func: &str) -> Result<(), String> {
+        write_bytes(self.pixels_mut(handle, func)?, bytes, format, func)
+    }
+
     /// The pixels behind an image or canvas handle, for writing.
     fn pixels_mut(&mut self, handle: i64, func: &str) -> Result<&mut Surface, String> {
         let idx = self.canvas_index(handle, func)?;

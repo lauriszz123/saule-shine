@@ -45,6 +45,9 @@ pub(crate) struct Atlas {
     /// What has been given a place and not yet sent to the texture: each
     /// cell's corner, its size and its texels. See [`Atlas::commit`].
     waiting: Vec<(usize, usize, usize, usize, Vec<u8>)>,
+    /// The whole texture as it was sent, where it has to be sent in large
+    /// pieces (`device::small_ones_lock_up`); empty elsewhere.
+    sent: Vec<u8>,
 }
 
 impl Atlas {
@@ -76,6 +79,7 @@ impl Atlas {
             shelf_x: 0,
             shelf_h: 0,
             waiting: Vec::new(),
+            sent: Vec::new(),
         })
     }
 
@@ -94,6 +98,9 @@ impl Atlas {
     pub(crate) fn commit(&mut self, gl: &glow::Context) {
         if self.waiting.is_empty() {
             return;
+        }
+        if super::small_ones_lock_up() {
+            self.merge();
         }
         // SAFETY: GL calls on the current context; each region is inside
         // the texture (`fits` checked it as it was placed).
@@ -118,6 +125,25 @@ impl Atlas {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.active_texture(glow::TEXTURE0);
         }
+    }
+
+    /// Make one piece of all that waits: whole rows of the texture, enough of
+    /// them for the driver to send without a small buffer.
+    fn merge(&mut self) {
+        let texel = if self.colour { 4 } else { 1 };
+        let row = self.size * texel;
+        self.sent.resize(row * self.size, 0);
+        let (mut top, mut bottom) = (self.size, 0);
+        for (x, y, cw, ch, texels) in self.waiting.drain(..) {
+            for (i, from) in texels.chunks_exact(cw * texel).enumerate() {
+                let at = (y + i) * row + x * texel;
+                self.sent[at..at + from.len()].copy_from_slice(from);
+            }
+            (top, bottom) = (top.min(y), bottom.max(y + ch));
+        }
+        let rows = (bottom - top).max(super::CUT / row + 1).min(self.size);
+        let top = top.min(self.size - rows);
+        self.waiting.push((0, top, self.size, rows, self.sent[top * row..(top + rows) * row].to_vec()));
     }
 
     pub(crate) fn delete(&self, gl: &glow::Context) {
@@ -163,6 +189,7 @@ impl Atlas {
             self.shelf_h = 0;
             // What waited was for the texture that has just gone.
             self.waiting.clear();
+            self.sent.clear();
             emptied = true;
             if !self.fits(cw, ch) {
                 return self.place(gl, key, mask, w, h).map(|(at, _)| (at, true));

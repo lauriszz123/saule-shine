@@ -68,6 +68,7 @@ mod random;
 mod raster;
 mod record;
 mod render;
+mod scene;
 mod state;
 mod swipe;
 mod timer;

@@ -2,6 +2,7 @@
 //! the shader programs Shine draws with. Shared (`Rc`) by the presenter and
 //! by every texture, so the context outlives everything made on it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 
@@ -74,13 +75,18 @@ pub(crate) struct Device {
     /// "OpenGL ES 3.1 Mesa … · D3D12 (AMD Radeon RX 6700 XT)".
     pub(crate) description: String,
     /// Whether each shape filled on its own (`gpu::fill`) is waited for
-    /// before the next: on WSL's D3D12 driver. There, enough of them
-    /// queued with what follows leaves the chip with work it never
-    /// finishes, and the next wait for it (an upload into the shape
-    /// atlas, `glFinish`) never returns, freezing the program. Each waited
-    /// for as it is drawn, the same work always finishes, so it is the
-    /// driver's, not the drawing's. No other driver needs it.
+    /// before the next: on WSL's D3D12 driver while it runs on a thread of
+    /// its own (Mesa's threaded context). There, enough of them queued with
+    /// what follows and the two threads end up waiting for each other, and
+    /// the next wait for the chip (an upload into the shape atlas,
+    /// `glFinish`) never returns, freezing the program. Shine has the driver
+    /// run on the program's thread instead ([`prefer_host_gpu`]), where the
+    /// same work always finishes and nothing is waited for: so this is only
+    /// where `GALLIUM_THREAD` was already set to have the thread. The wait
+    /// is about 1.4 ms a shape. No other driver needs it.
     pub(crate) wait_on_fills: bool,
+    /// Whether rounded shapes join the batch (see `gpu::batches_rounds`).
+    pub(crate) batch_rounds: bool,
     /// The most edges an outline can have for the GPU to cover it from
     /// them (see `ShapeKey::edges`): one uniform each, as many as the chip
     /// has less those the rest of the shader takes, a thousand at most.
@@ -96,7 +102,7 @@ pub(crate) struct Device {
 /// The plainest variant of each shader: an image as it is, a rectangle in
 /// one colour, text at a whole-pixel place, all blended over what is there.
 /// The batch shader every device is tried with: alpha blending, smooth.
-const PLAIN_BATCH: BatchKey = BatchKey { mode: 0, hard: false, pictures: false };
+const PLAIN_BATCH: BatchKey = BatchKey { mode: 0, hard: false, pictures: false, rounds: false };
 
 const PLAIN_BLIT: BlitKey =
     BlitKey { mode: 0, check_inside: false, rounded: false, nearest: false, opaque: false, simple: false };
@@ -480,7 +486,9 @@ impl Device {
                 gl.get_parameter_string(glow::VERSION),
                 gl.get_parameter_string(glow::RENDERER)
             );
-            let wait_on_fills = description.contains("D3D12");
+            let wait_on_fills = description.contains("D3D12") && driver_threaded();
+            LOCKS_UP.store(description.contains("D3D12"), Ordering::Relaxed);
+            let batch_rounds = super::batches_rounds(&description);
             let vectors = if es {
                 gl.get_parameter_i32(glow::MAX_FRAGMENT_UNIFORM_VECTORS)
             } else {
@@ -512,6 +520,7 @@ impl Device {
                 display,
                 description,
                 wait_on_fills,
+                batch_rounds,
                 most_edges,
                 apart: false,
             })
@@ -547,6 +556,30 @@ impl Device {
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.disable(glow::BLEND);
         }
+    }
+
+    /// Make this the device GL calls go to: only ever needed where there is
+    /// another (`scene::draw` has one of its own when Shine draws on the
+    /// processor). A failure is left for the next call to report.
+    pub(crate) fn make_current(&self) {
+        let _ = match (&self.surface, &self.context) {
+            (Some(surface), context) => context.make_current(surface),
+            #[cfg(target_os = "macos")]
+            (None, PossiblyCurrentContext::Cgl(c)) => c.make_current_surfaceless(),
+            #[cfg(not(target_os = "macos"))]
+            (None, PossiblyCurrentContext::Egl(c)) => c.make_current_surfaceless(),
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+            (None, PossiblyCurrentContext::Glx(c)) => c.make_current_surfaceless(),
+            #[cfg(windows)]
+            (None, PossiblyCurrentContext::Wgl(c)) => c.make_current_surfaceless(),
+        };
+    }
+
+    /// Bind the vertex array Shine's own draws use, after some other.
+    pub(crate) fn bind_own_vertex_array(&self) {
+        // SAFETY: a GL call on the current context; only made where there
+        // are such arrays, which is where one was bound.
+        unsafe { self.gl.bind_vertex_array(self.vertex_array) };
     }
 
     /// Show what has been drawn into the window.
@@ -755,14 +788,33 @@ fn rank(on_screen: Option<bool>, discrete: bool) -> u8 {
 /// server and draws on the CPU instead (llvmpipe), which is slower than not
 /// using OpenGL at all. Asking for it by name, before Mesa loads, gets the
 /// real card. A `GALLIUM_DRIVER` already set is left as it is.
+///
+/// That driver is also kept to the program's own thread (`GALLIUM_THREAD=0`,
+/// unless it is set already): on a thread of its own it stops for good once
+/// enough is queued (see `Device::wait_on_fills`).
 fn prefer_host_gpu() {
     #[cfg(target_os = "linux")]
-    if std::path::Path::new("/dev/dxg").exists() && std::env::var_os("GALLIUM_DRIVER").is_none() {
+    if std::path::Path::new("/dev/dxg").exists() {
+        let driver = std::env::var_os("GALLIUM_DRIVER");
         // SAFETY: set once, on the thread that draws, before any GL library
         // is loaded; nothing else in Shine reads or writes the environment
         // while a window opens.
-        unsafe { std::env::set_var("GALLIUM_DRIVER", "d3d12") };
+        unsafe {
+            if driver.is_none() {
+                std::env::set_var("GALLIUM_DRIVER", "d3d12");
+            }
+            if driver.is_none_or(|driver| driver == "d3d12") && std::env::var_os("GALLIUM_THREAD").is_none() {
+                std::env::set_var("GALLIUM_THREAD", "0");
+            }
+        }
     }
+}
+
+/// Whether Mesa's driver runs on a thread of its own: it does unless
+/// `GALLIUM_THREAD` says not, in one of the words Mesa takes for no.
+fn driver_threaded() -> bool {
+    !std::env::var("GALLIUM_THREAD")
+        .is_ok_and(|v| ["0", "n", "no", "f", "false"].contains(&v.to_ascii_lowercase().as_str()))
 }
 
 /// Which window-system interfaces to try, best first, for this platform.
@@ -866,5 +918,83 @@ mod tests {
         };
         assert_eq!(order(false), ["intel", "geforce", "software"]);
         assert_eq!(order(true), ["geforce", "intel", "software"]);
+    }
+}
+
+/// Whether the driver is Mesa's for D3D12 (WSL), which can stop for good as it
+/// makes a small buffer.
+///
+/// It cuts buffers of up to 64 KB from larger ones, under a lock. Out of
+/// those, it makes another with the lock held, and as it does lets go of
+/// whatever the chip has finished with; where a small buffer is among that,
+/// it waits for the lock it holds itself (`pb_slab_manager_create_buffer`,
+/// `d3d12_bo_new`, `pb_slab_buffer_destroy`; Mesa 26.2). The program is then
+/// frozen. So Shine asks for no small buffers there ([`stream`]), and where
+/// the driver makes them itself, to send a few pixels with, has it let go of
+/// everything first ([`hand_over`]).
+static LOCKS_UP: AtomicBool = AtomicBool::new(false);
+/// The largest buffer that driver cuts from another, in bytes.
+pub(crate) const CUT: usize = 64 * 1024;
+
+/// Whether that is the driver in use.
+pub(crate) fn small_ones_lock_up() -> bool {
+    LOCKS_UP.load(Ordering::Relaxed)
+}
+
+/// Called before `bytes` bytes at a time are sent into a texture or a buffer
+/// that is kept: see [`LOCKS_UP`].
+pub(crate) fn hand_over(gl: &glow::Context, bytes: usize) {
+    if bytes > CUT || !LOCKS_UP.load(Ordering::Relaxed) {
+        return;
+    }
+    // Everything asked for so far is waited for. The driver lets go of it as
+    // it hands over the next work, whatever that is: here a single pixel,
+    // drawn nowhere.
+    // SAFETY: GL calls on the current context, on objects made here; what was
+    // bound is bound again.
+    unsafe {
+        gl.finish();
+        let (Ok(texture), Ok(framebuffer)) = (gl.create_texture(), gl.create_framebuffer()) else { return };
+        let had_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+        let had_framebuffer = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+        let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        let none = glow::PixelUnpackData::Slice(None);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, none);
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+        gl.framebuffer_texture_2d(
+            glow::DRAW_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        gl.disable(glow::SCISSOR_TEST);
+        gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
+        gl.flush();
+        if scissor {
+            gl.enable(glow::SCISSOR_TEST);
+        }
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, had_framebuffer);
+        gl.bind_texture(glow::TEXTURE_2D, had_texture);
+        gl.delete_framebuffer(framebuffer);
+        gl.delete_texture(texture);
+    }
+}
+
+/// Fill the buffer bound to `target` with what the next draw takes from it,
+/// in storage of its own (see [`LOCKS_UP`] for how much).
+///
+/// # Safety
+/// The device's context is current, with a buffer bound to `target`.
+pub(crate) unsafe fn stream(gl: &glow::Context, target: u32, bytes: &[u8]) {
+    // SAFETY: the caller's.
+    unsafe {
+        if bytes.len() <= CUT && LOCKS_UP.load(Ordering::Relaxed) {
+            gl.buffer_data_size(target, CUT as i32 + 256, glow::STREAM_DRAW);
+            gl.buffer_sub_data_u8_slice(target, 0, bytes);
+        } else {
+            gl.buffer_data_u8_slice(target, bytes, glow::STREAM_DRAW);
+        }
     }
 }

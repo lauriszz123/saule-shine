@@ -17,6 +17,7 @@ mod mirror;
 mod outside;
 mod parts;
 mod pixels;
+mod scene;
 mod scratch;
 mod shader;
 mod text;
@@ -29,6 +30,7 @@ mod gpu_tests;
 pub(crate) use canvas::*;
 pub(crate) use draw::*;
 pub(crate) use mirror::{GpuState, Which};
+pub(crate) use pixels::surface_from_bytes;
 pub(crate) use scratch::*;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -92,6 +94,8 @@ pub struct Renderer {
     /// Runs of text drawn once on the GPU and not yet kept whole: see
     /// `Renderer::gpu_text_kept`.
     pub(crate) runs_seen: std::collections::HashSet<u64>,
+    /// What scenes are drawn with, from the first one on (see `scene`).
+    pub(crate) scenes: Option<Box<scene::Scenes>>,
     /// The shared memory images made from memory are copied from, by
     /// canvas index (see `outside`).
     #[cfg(target_os = "linux")]
@@ -125,6 +129,7 @@ impl Renderer {
             kept_whole: None,
             piece: None,
             runs_seen: std::collections::HashSet::new(),
+            scenes: None,
             #[cfg(target_os = "linux")]
             outside: std::collections::HashMap::new(),
         }

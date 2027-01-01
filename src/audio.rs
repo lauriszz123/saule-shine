@@ -10,6 +10,9 @@
 //! make sound effects without shipping a file, and what `Audio.newSourceFrom`
 //! turns into a playable source.
 //!
+//! `SoundQueue` (`queue`) is for sound worked out while it plays, handed over
+//! a block at a time.
+//!
 //! With no audio device (a headless machine, a container), every call still
 //! works and nothing is heard: a game should not die for want of speakers.
 //! `Audio.isAvailable()` says which case this is.
@@ -20,6 +23,8 @@
 //! took three quarters of a core, kernel time mostly, in a window manager
 //! that had played one short alert since it started. A sound played after
 //! the device was let go of opens it again.
+
+mod queue;
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -85,6 +90,15 @@ fn with_output<R>(f: impl FnOnce(Option<&OutputStreamHandle>) -> R) -> R {
         });
         f(out.as_ref().map(|o| &o.handle))
     })
+}
+
+/// Count `sink` among those playing (see [`SINKS`]).
+fn remember(sink: &Arc<Sink>) {
+    SINKS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.retain(|w| w.strong_count() > 0);
+        s.push(Arc::downgrade(sink));
+    });
 }
 
 /// Whether any sound has something left to play (paused ones too: they
@@ -213,11 +227,7 @@ impl Source {
             sink.set_volume(self.volume);
             sink.set_speed(self.pitch);
             sink.append(voice);
-            SINKS.with(|s| {
-                let mut s = s.borrow_mut();
-                s.retain(|w| w.strong_count() > 0);
-                s.push(Arc::downgrade(&sink));
-            });
+            remember(&sink);
             Some(sink)
         });
     }

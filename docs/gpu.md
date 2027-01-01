@@ -112,6 +112,24 @@ Each step keeps the CPU path and is checked against it pixel for pixel.
    of text was one draw already. 150 rounded, see-through cards a frame:
    150 draws before, 1 now.
 
+   Rounded rectangles in a flat colour join it too, worked out for each
+   pixel by the batch's own shader from the shape's edges (its `rounds`
+   variant), on WSL's D3D12 driver and Mesa's software renderers; elsewhere
+   they come from the shape atlas as before (`gpu::batches_rounds`,
+   `SHINE_GPU_ROUNDS=0` or `1` says otherwise). On D3D12 each had cost a
+   `glFinish` of about 1.4 ms, without which the driver hung: its thread and
+   the program's ended up waiting for each other. Shine now has that driver
+   run on the program's thread (`GALLIUM_THREAD=0`), where nothing hangs and
+   nothing is waited for. 100 rounded rectangles at 1280×720, a frame:
+
+   | Chip                   | Before | Now     |
+   |------------------------|--------|---------|
+   | D3D12 (RX 6700 XT)     | 154 ms | 0.8 ms  |
+   | llvmpipe               | 3.7 ms | 1.4 ms  |
+
+   The wait is still made where `GALLIUM_THREAD` was already set to keep the
+   driver's thread, for each shape drawn on its own (`Device::wait_on_fills`).
+
 ### Measured on Saule Linux in QEMU
 
 `examples/gpu-load` in saule-linux (a gradient, 150 moving see-through
@@ -134,6 +152,49 @@ host — 13 ms of waiting (idle, not busy), so 55 fps rather than 60. A fence
 passed with the frame (`EGL_ANDROID_native_fence_sync`) would let it go on
 at once.
 
+## 3D scenes
+
+`src/scene/` holds a scene (`graph`, `mesh`, `material`, `light`, `camera`,
+`model` for glTF) as plain data that knows no chip. `scene::draw::Drawer`
+draws it, made the first time a scene is rendered (`render::scene`) and let
+go of with the window. It has shaders of its own, `#version 300 es` or `330`.
+
+- **Where**: on the device Shine draws on; or the one the window presents
+  through; or, on Linux, a device with no window, the view then read back.
+- **State**: a pass starts by drawing the batch, uses its own framebuffers
+  and vertex arrays, and puts back what the rest of Shine takes for granted
+  (`Restore`). A test draws 2D with passes in between and without: the pixels
+  are identical.
+- **A pass**: everything in its place; what the camera cannot see left out;
+  shadow maps, unless nothing in them has changed; what is solid, sorted so
+  that equal meshes and materials are one instanced draw; what is see-through,
+  from the back. Four samples a pixel, mixed as the view is copied to the
+  canvas; a bent lens or a see-through background takes one more pass.
+- **Light**: metal-roughness (GGX), light from the sky and the ground, worked
+  out in linear numbers, eased into white by Khronos's neutral curve and
+  written as sRGB. Places are counted from the camera, so small things far
+  from the origin do not shake.
+- **Shadows**: the sun has one map where that is fine enough for everything
+  in view, else three, each further away and coarser; a spot has one. The
+  edge is a tent five texels wide. Each look into the map is compared with
+  where the surface's own plane is there, which keeps a surface out of its
+  own shadow with hardly any bias: nothing striped, nothing floating.
+
+A floor and 500 things in 40 materials, a sun and a spot with shadows (4 maps,
+800,000 triangles with them), a frame:
+
+| Chip               | 640×360 | 1280×720 | 1280×720, nothing moving |
+|--------------------|---------|----------|--------------------------|
+| D3D12 (RX 6700 XT) | 2.2 ms  | 2.2 ms   | 1.8 ms                   |
+| llvmpipe           | 113 ms  | 128 ms   | 88 ms                    |
+
+llvmpipe's time goes by triangles far more than by pixels: coarser round
+shapes (`segments`) are what helps there. `cargo test --release scenes_timed
+-- --ignored --nocapture` measures it again.
+
+Not done: a reduced level for OpenGL ES 2.0, shadows from point lights,
+animations and skins.
+
 ## Switches
 
 - `SHINE_GPU=0` — no GPU: frames go through shared memory or minifb.
@@ -149,3 +210,7 @@ at once.
   pixels even where it could share its GPU buffers.
 - Under WSL, Shine asks Mesa for its D3D12 driver (`GALLIUM_DRIVER=d3d12`)
   unless `GALLIUM_DRIVER` is set: Mesa otherwise draws on the CPU there.
+  And it has that driver do without a thread of its own (`GALLIUM_THREAD=0`)
+  unless `GALLIUM_THREAD` is set, because with one it can hang.
+- `SHINE_GPU_ROUNDS=0` or `1` — whether rounded shapes are gathered with the
+  rest (see Batching), whatever the chip.

@@ -103,6 +103,7 @@ impl Renderer {
     /// Draw on `dev` from now on, where an operation can.
     pub(crate) fn attach_gpu(&mut self, dev: Rc<Device>) {
         if self.gpu.is_none() && gpu::drawing_wanted() {
+            self.scenes_follow(&dev);
             self.gpu = Some(GpuState {
                 dev,
                 screen: Mirror::default(),
@@ -138,6 +139,7 @@ impl Renderer {
                 self.sync_cpu(Which::Canvas(idx));
             }
         }
+        self.scenes = None;
         self.gpu = None;
     }
 
@@ -291,6 +293,22 @@ impl Renderer {
             self.screen_dirty = true;
             self.drew_on_screen();
         }
+    }
+
+    /// A number for what `which` shows, which nothing else has had: the
+    /// same one until its pixels change (see [`Mirror::version`]). `None`
+    /// where it is not on the GPU.
+    pub(super) fn pixels_version(&mut self, idx: usize) -> Option<u64> {
+        let mirror = self.gpu.as_mut()?.canvases.get_mut(&idx)?;
+        let next = || NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // An app's own buffers change without a word.
+        if mirror.shared.is_some() {
+            return Some(next());
+        }
+        if mirror.version == 0 {
+            mirror.version = next();
+        }
+        Some(mirror.version)
     }
 
     pub(super) fn texture(&self, which: Which) -> Option<&Texture> {

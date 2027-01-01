@@ -364,7 +364,7 @@ pub fn decode_base64(data: &str) -> Result<Surface, String> {
 
 /// Standard base64 (RFC 4648) with optional `=` padding, tolerating the
 /// whitespace a long literal is usually wrapped with.
-fn from_base64(data: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn from_base64(data: &str) -> Result<Vec<u8>, String> {
     /// Value of a base64 digit, or `None` for anything else.
     fn digit(b: u8) -> Option<u32> {
         match b {
