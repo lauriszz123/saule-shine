@@ -127,5 +127,11 @@ windows-sys = { version = "0.61", features = [
 # release land in one `update` is not lost, and it can hold the window open
 # when its close button is pressed (`Window.holdClose`). Drop this when
 # minifb offers both upstream.
+#
+# cpal 0.15.3 with a small patch (`vendor/cpal`, marked "Shine patch"): under
+# ALSA a sound whose buffer ran empty, or whose device went away, had its
+# thread report the same error for ever, and the program wait for that thread
+# as it let go of the device (#23).
 [patch.crates-io]
 minifb = { path = "vendor/minifb" }
+cpal = { path = "vendor/cpal" }
