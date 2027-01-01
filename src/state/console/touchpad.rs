@@ -34,6 +34,14 @@
 //! - **a scroll let go of while moving carries on**, slowing, as a wheel
 //!   with some weight to it would ([`Pad::coast`]): until it has run
 //!   down, or the pad is touched again;
+//! - **three fingers or four swipe**, and move nothing else: how far they
+//!   have gone is said a report at a time, from the first millimetre until
+//!   they lift, across or up and down, whichever way they set off
+//!   ([`Sweep`]). They have to go together: three that spread or close
+//!   (a pinch) are no swipe, a palm or a thumb lying still beside two that
+//!   move is none of theirs, and the two scroll. A third finger that joins
+//!   a scroll well under way leaves it a scroll. The pad pressed down is a
+//!   press, however many fingers are on it, for the rest of that touch;
 //! - **a tap and then a touch drags**: a finger put back down straight
 //!   after a tap ([`DRAGS_WITHIN`]) holds the primary button until it
 //!   lifts, so what was tapped is dragged, and two taps are two clicks. A
@@ -154,12 +162,34 @@ impl Rail {
 /// The most fingers a pad follows.
 const SLOTS: usize = 10;
 
+/// How far three fingers go, in widths of the pad, before they are
+/// swiping: a millimetre or so, and further than they roll in a tap.
+const SETS_OFF: f64 = 0.012;
+/// How much of what the fingers go on average each of them goes at the
+/// least, for them to be going together.
+const TOGETHER: f64 = 0.4;
+/// Two fingers have gone this far, in widths of the pad, and another less
+/// than [`LIES`]: that one is a palm, or a thumb, and they scroll.
+const PASSES: f64 = 0.02;
+const LIES: f64 = 0.004;
+/// How long after a touch begins, in seconds, a third finger still makes
+/// it a swipe, whatever two have scrolled by then: the fingers of a hand
+/// already moving come down one after another.
+const JOINS: f64 = 0.15;
+/// How many reports a pad that says where its fingers are together (a box,
+/// or one place) is not followed for once it counts others: the place
+/// leaps from one finger to another a report or two behind the count.
+const UNSETTLED: u8 = 2;
+
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TOOL_TYPE: u16 = 0x37;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
+/// What a pad that can tell calls a contact that is no finger.
+const MT_TOOL_PALM: i32 = 2;
 
 /// How much further the pointer goes for a finger moving at `speed`, in
 /// widths of the pad a second: a little under the plain distance when
@@ -223,30 +253,31 @@ pub(super) enum Tap {
     Release,
 }
 
-/// Which way three fingers or more swept the pad.
+/// What three fingers or more do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Swipe {
-    Up,
-    Down,
-    Left,
-    Right,
+    /// They have set off together,
+    Began,
+    /// are so far from there, across or down (the other is 0), in widths
+    /// of the pad,
+    Moved((f64, f64)),
+    /// and have lifted, one of them at the least.
+    Ended,
 }
 
-impl Swipe {
-    /// What the window manager hears of it, as a key.
-    pub(super) fn key(self) -> &'static str {
-        match self {
-            Swipe::Up => "swipeup",
-            Swipe::Down => "swipedown",
-            Swipe::Left => "swipeleft",
-            Swipe::Right => "swiperight",
-        }
-    }
+/// Three fingers on their way.
+#[derive(Clone, Copy, Default)]
+struct Sweep {
+    /// They have set off; and across, or down.
+    on: bool,
+    across: bool,
+    /// How far they have come since.
+    gone: f64,
+    /// How many fingers there were at the last report.
+    count: usize,
+    /// How many reports to come are not to be followed (see [`UNSETTLED`]).
+    unsettled: u8,
 }
-
-/// How far three fingers go, as a share of the pad's height (or width,
-/// across), to be a swipe.
-const SWIPES: f64 = 0.12;
 
 /// What a report came to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -257,7 +288,7 @@ pub(super) struct Motion {
     /// How far two fingers scrolled, as shares of the pad's width and
     /// height.
     pub(super) scroll: (f64, f64),
-    /// Three fingers or more swept the pad, once a touch.
+    /// What three fingers or more did.
     pub(super) swipe: Option<Swipe>,
 }
 
@@ -266,6 +297,8 @@ struct Slot {
     id: i32,
     x: i32,
     y: i32,
+    /// The pad says it is no finger.
+    palm: bool,
 }
 
 /// Which reading a contact is: a slot and the kernel's number for the
@@ -289,6 +322,10 @@ struct Contact {
     last: f64,
     /// How far it is from where it came down, across and down.
     gone: (f64, f64),
+    /// How far it has gone since the fingers on the pad last changed,
+    swept: (f64, f64),
+    /// and that it lay still while others beside it moved.
+    lying: bool,
 }
 
 pub(super) struct Pad {
@@ -310,12 +347,9 @@ pub(super) struct Pad {
     began: Option<f64>,
     /// This touch has had two fingers on it: it scrolls from then on.
     two: bool,
-    /// It has had three or more: it swipes from then on, and how far it
-    /// went, across and down, as shares of the pad; and whether it has
-    /// swiped yet.
+    /// It has had three or more: it swipes from then on.
     three: bool,
-    swept: (f64, f64),
-    swiped: bool,
+    sweep: Sweep,
     /// When a tap of one finger last ended, and whether the touch on the
     /// pad now is one that began straight after and holds its button.
     tapped: Option<Instant>,
@@ -342,7 +376,7 @@ impl Pad {
         Pad {
             shape,
             slot: 0,
-            slots: [Slot { id: -1, x: 0, y: 0 }; SLOTS],
+            slots: [Slot { id: -1, x: 0, y: 0, palm: false }; SLOTS],
             only: (0, 0),
             touching: false,
             counted: 0,
@@ -352,8 +386,7 @@ impl Pad {
             began: None,
             two: false,
             three: false,
-            swept: (0.0, 0.0),
-            swiped: false,
+            sweep: Sweep::default(),
             tapped: None,
             dragging: false,
             sure: false,
@@ -372,7 +405,11 @@ impl Pad {
             ABS_X => self.only.0 = value,
             ABS_Y => self.only.1 = value,
             ABS_MT_SLOT => self.slot = (value.max(0) as usize).min(SLOTS - 1),
-            ABS_MT_TRACKING_ID => self.slots[self.slot].id = value,
+            ABS_MT_TRACKING_ID => {
+                self.slots[self.slot].id = value;
+                self.slots[self.slot].palm = false;
+            }
+            ABS_MT_TOOL_TYPE => self.slots[self.slot].palm = value == MT_TOOL_PALM,
             ABS_MT_POSITION_X => self.slots[self.slot].x = value,
             ABS_MT_POSITION_Y => self.slots[self.slot].y = value,
             _ => {}
@@ -415,9 +452,8 @@ impl Pad {
         self.at = None;
         self.began = None;
         self.two = false;
+        // A swipe is over with the report this comes in (`report`).
         self.three = false;
-        self.swept = (0.0, 0.0);
-        self.swiped = false;
         self.sure = false;
         self.unsure = (0.0, 0.0);
         self.scrolled.clear();
@@ -573,7 +609,7 @@ impl Pad {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, slot)| slot.id >= 0)
+            .filter(|(_, slot)| slot.id >= 0 && !slot.palm)
             .collect();
         if self.shape.semi && down.len() >= 2 {
             let (a, b) = (down[0].1, down[1].1);
@@ -619,7 +655,16 @@ impl Pad {
                 // A finger that has just come down has moved nowhere.
                 let low = shape.buttonpad && shape.down(y) >= RESTS_BELOW;
                 let resting = if boxed { thumb_in_box } else { low };
-                next.push(Contact { key, x, y, resting, last: 0.0, gone: (0.0, 0.0) });
+                next.push(Contact {
+                    key,
+                    x,
+                    y,
+                    resting,
+                    last: 0.0,
+                    gone: (0.0, 0.0),
+                    swept: (0.0, 0.0),
+                    lying: false,
+                });
                 moves.push((0.0, 0.0));
                 continue;
             };
@@ -634,7 +679,10 @@ impl Pad {
             // together, below.)
             let moved = gone.0.hypot(shape.squared(gone.1)) / shape.width() > THUMB_MOVES;
             let resting = was.resting && (boxed || (shape.down(ny) > LEAVES_ABOVE && !moved));
-            next.push(Contact { key, x: nx, y: ny, resting, last: far, gone });
+            let swept = (was.swept.0 + dx, was.swept.1 + shape.squared(dy));
+            // A palm that sets off after all is a finger.
+            let lying = was.lying && swept.0.hypot(swept.1) / shape.width() <= THUMB_MOVES;
+            next.push(Contact { key, x: nx, y: ny, resting, last: far, gone, swept, lying });
             moves.push((dx, dy));
         }
         // A thumb that goes along with the finger above it is the lower
@@ -652,7 +700,7 @@ impl Pad {
         let before = self.at.replace(at);
         if self.contacts.is_empty() {
             self.at = None;
-            return Motion::default();
+            return self.not_swiping();
         }
         let began = *self.began.get_or_insert(at);
 
@@ -681,7 +729,7 @@ impl Pad {
             (1, most)
         } else {
             let mut moving: Vec<usize> =
-                (0..self.contacts.len()).filter(|&i| !self.contacts[i].resting).collect();
+                (0..self.contacts.len()).filter(|&i| !self.contacts[i].aside()).collect();
             // A finger alone moves the pointer wherever it came down.
             if moving.is_empty() && self.contacts.len() == 1 {
                 moving.push(0);
@@ -710,28 +758,27 @@ impl Pad {
             (across * faster, down * faster)
         };
         if self.held {
-            return Motion { pointer: pointing(), ..Motion::default() };
+            let pointer = pointing();
+            return Motion { pointer, ..self.not_swiping() };
         }
-        if fingers >= 3 || self.counted >= 3 {
+        // Three fingers: not one more beside two that have been scrolling
+        // for a while. (What a press left on the pad moves nothing.)
+        let scrolling = self.two && self.rail != Rail::Unknown && at - began > JOINS;
+        if !self.three && self.three_down() && !scrolling {
             self.three = true;
+            self.two = false;
+            self.scrolled.clear();
             self.dragging = false;
         }
-        // Three fingers move nothing: once they have gone far enough one
-        // way, that is a swipe.
         if self.three {
-            self.swept = (self.swept.0 + across, self.swept.1 + dy / shape.height());
-            let (wide, high) = (self.swept.0.abs(), self.swept.1.abs());
-            if self.swiped || wide.max(high) < SWIPES {
-                return Motion::default();
+            if self.touch.pressed || !self.three_down() {
+                return self.not_swiping();
             }
-            self.swiped = true;
-            let swipe = match (high >= wide, self.swept) {
-                (true, (_, down)) if down < 0.0 => Swipe::Up,
-                (true, _) => Swipe::Down,
-                (false, (across, _)) if across < 0.0 => Swipe::Left,
-                (false, _) => Swipe::Right,
-            };
-            return Motion { swipe: Some(swipe), ..Motion::default() };
+            let motion = self.sweep(&moves);
+            // Two of them went and the rest lay still: from here on the two
+            // scroll.
+            self.three = self.three_down();
+            return motion;
         }
         if fingers >= 2 {
             self.two = true;
@@ -761,6 +808,111 @@ impl Pad {
             pointer = std::mem::take(&mut self.unsure);
         }
         Motion { pointer, ..Motion::default() }
+    }
+}
+
+impl Contact {
+    /// A thumb waiting to press, or a palm: not one of the fingers that
+    /// move things.
+    fn aside(&self) -> bool {
+        self.resting || self.lying
+    }
+}
+
+impl Pad {
+    /// No three fingers on the pad: a swipe that was on is over.
+    fn not_swiping(&mut self) -> Motion {
+        let was = std::mem::take(&mut self.sweep);
+        Motion { swipe: was.on.then_some(Swipe::Ended), ..Motion::default() }
+    }
+
+    /// Whether three fingers are on the pad, or as many counted by one that
+    /// does not say where each of them is.
+    fn three_down(&self) -> bool {
+        let placed = self.contacts.iter().filter(|c| !c.lying).count();
+        placed >= 3 || (self.counted >= 3 && self.contacts.len() < 3)
+    }
+
+    /// Three fingers or more are on the pad, and did `moves` in this
+    /// report, a contact each.
+    fn sweep(&mut self, moves: &[(f64, f64)]) -> Motion {
+        let shape = self.shape;
+        let wide = shape.width();
+        // The place of all of them together leaps as one comes or goes.
+        let together = self.contacts.len() < 3;
+        let count = self.contacts.len().max(usize::from(self.counted));
+        if count != self.sweep.count {
+            self.sweep.count = count;
+            self.sweep.unsettled = if together { UNSETTLED } else { 0 };
+            // Fingers setting off do so from where all of them are down.
+            for contact in self.contacts.iter_mut().filter(|_| !self.sweep.on) {
+                contact.swept = (0.0, 0.0);
+            }
+            return Motion::default();
+        }
+        if self.sweep.unsettled > 0 {
+            self.sweep.unsettled -= 1;
+            return Motion::default();
+        }
+
+        if self.sweep.on {
+            // By the fingers that go along: one more that has just come
+            // down, or lies there, holds nothing back.
+            let across = self.sweep.across;
+            let far = |c: &Contact| if across { c.swept.0 } else { c.swept.1 };
+            let most = self.contacts.iter().map(|c| far(c).abs()).fold(0.0, f64::max);
+            let (mut sum, mut going) = (0.0, 0.0);
+            for (contact, by) in self.contacts.iter().zip(moves) {
+                if far(contact).abs() * 3.0 >= most {
+                    sum += if across { by.0 } else { shape.squared(by.1) };
+                    going += 1.0;
+                }
+            }
+            if sum == 0.0 {
+                return Motion::default();
+            }
+            self.sweep.gone += sum / going / wide;
+            let gone = self.sweep.gone;
+            let to = if across { (gone, 0.0) } else { (0.0, gone) };
+            return Motion { swipe: Some(Swipe::Moved(to)), ..Motion::default() };
+        }
+
+        // Whether they are going, together; or two of them, past others.
+        let far = |c: &Contact| c.swept.0.hypot(c.swept.1) / wide;
+        if !together {
+            let passing = self.contacts.iter().filter(|c| far(c) >= PASSES).count();
+            if passing >= 2 {
+                for contact in &mut self.contacts {
+                    if contact.swept.0.hypot(contact.swept.1) / wide < LIES {
+                        contact.lying = true;
+                        contact.swept = (0.0, 0.0);
+                    }
+                }
+            }
+        }
+        let going: Vec<&Contact> = self.contacts.iter().filter(|c| !c.lying).collect();
+        if !together && going.len() < 3 {
+            return Motion::default();
+        }
+        let n = going.len() as f64;
+        let mean = going
+            .iter()
+            .fold((0.0, 0.0), |sum, c| (sum.0 + c.swept.0 / n, sum.1 + c.swept.1 / n));
+        let across = mean.0.abs() >= mean.1.abs();
+        let along = |c: &Contact| if across { c.swept.0 } else { c.swept.1 };
+        let way = if across { mean.0 } else { mean.1 };
+        // A corner of a box may stand still (an older pad follows one
+        // finger of three), but not go the other way.
+        let least = if together { -TOGETHER } else { TOGETHER };
+        if way.abs() / wide < SETS_OFF || going.iter().any(|c| along(c) / way < least) {
+            return Motion::default();
+        }
+        self.sweep.on = true;
+        self.sweep.across = across;
+        self.sweep.gone = 0.0;
+        // However little they went, it was no tap.
+        self.touch.travelled = f64::MAX;
+        Motion { swipe: Some(Swipe::Began), ..Motion::default() }
     }
 }
 
@@ -1405,23 +1557,314 @@ mod tests {
         (pad, said)
     }
 
-    #[test]
-    fn three_fingers_swept_up_swipe_once_and_move_nothing() {
-        // 100 units a report up a pad 3000 high: 0.12 of it in four.
-        let (_, said) = three_fingers(0, -100, 10);
-        let swipes: Vec<Swipe> = said.iter().filter_map(|m| m.swipe).collect();
-        assert_eq!(swipes, vec![Swipe::Up]);
-        assert!(said.iter().all(|m| m.pointer == (0.0, 0.0) && m.scroll == (0.0, 0.0)), "{said:?}");
+    /// How far a swipe had come at each report that moved it.
+    fn moved(said: &[Motion]) -> Vec<(f64, f64)> {
+        said.iter()
+            .filter_map(|m| match m.swipe {
+                Some(Swipe::Moved(to)) => Some(to),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count(said: &[Motion], what: Swipe) -> usize {
+        said.iter().filter(|m| m.swipe == Some(what)).count()
+    }
+
+    fn quiet(said: &[Motion]) -> bool {
+        said.iter().all(|m| m.pointer == (0.0, 0.0) && m.scroll == (0.0, 0.0))
     }
 
     #[test]
-    fn three_fingers_swipe_whichever_way_they_go_further() {
-        let way = |dx: i32, dy: i32| three_fingers(dx, dy, 10).1.iter().find_map(|m| m.swipe);
-        assert_eq!(way(0, 100), Some(Swipe::Down));
-        assert_eq!(way(-150, 20), Some(Swipe::Left));
-        assert_eq!(way(150, -20), Some(Swipe::Right));
-        // Not far enough: nothing.
-        assert_eq!(three_fingers(0, -20, 10).1.iter().find_map(|m| m.swipe), None);
+    fn three_fingers_are_followed_from_the_first_millimetre_and_move_nothing_else() {
+        // 100 units a report across a pad 4000 wide.
+        let (_, said) = three_fingers(100, 0, 10);
+        assert_eq!(count(&said, Swipe::Began), 1);
+        let to = moved(&said);
+        assert!(to.len() >= 7, "{to:?}");
+        assert!(to.windows(2).all(|w| (w[1].0 - w[0].0 - 0.025).abs() < 1e-9), "{to:?}");
+        assert!(to[0].0 < 0.026 && to.iter().all(|m| m.1 == 0.0), "{to:?}");
+        assert!(quiet(&said), "{said:?}");
+        // Back again: it goes back with them, past where it began.
+        let (mut pad, _) = three_fingers(100, 0, 5);
+        let mut last = 0.0;
+        for n in 1..12 {
+            for (slot, x) in [(0, 1000), (1, 1500), (2, 2000)] {
+                finger(&mut pad, slot, slot + 1, x + 500 - 100 * n, 2000);
+            }
+            if let Some(Swipe::Moved((x, _))) = report(&mut pad, 5 + n as u32).swipe {
+                last = x;
+            }
+        }
+        assert!(last < -0.1, "{last}");
+    }
+
+    #[test]
+    fn a_swipe_goes_the_way_the_fingers_set_off_and_stays_that_way() {
+        let last = |dx, dy| moved(&three_fingers(dx, dy, 10).1).last().copied();
+        assert!(last(0, 60).is_some_and(|(x, y)| x == 0.0 && y > 0.1));
+        assert!(last(0, -60).is_some_and(|(x, y)| x == 0.0 && y < -0.1));
+        assert!(last(-150, 40).is_some_and(|(x, y)| x < -0.2 && y == 0.0));
+        // Not gone anywhere: no swipe.
+        assert_eq!(count(&three_fingers(0, -3, 10).1, Swipe::Began), 0);
+    }
+
+    #[test]
+    fn a_swipe_ends_as_a_finger_lifts_and_the_rest_do_nothing_until_all_have() {
+        let (mut pad, _) = three_fingers(100, 0, 6);
+        finger(&mut pad, 2, -1, 0, 0);
+        assert_eq!(report(&mut pad, 7).swipe, Some(Swipe::Ended));
+        for n in 8..14 {
+            finger(&mut pad, 0, 1, 1600 + 100 * n, 2000);
+            finger(&mut pad, 1, 2, 2100 + 100 * n, 2000);
+            assert_eq!(report(&mut pad, n as u32), Motion::default());
+        }
+        // All at once, the report that says so ends it.
+        let (mut pad, _) = three_fingers(100, 0, 6);
+        for slot in 0..3 {
+            finger(&mut pad, slot, -1, 0, 0);
+        }
+        assert_eq!(pad.touched(false, at(140), false), None);
+        assert_eq!(report(&mut pad, 7).swipe, Some(Swipe::Ended));
+        assert_eq!(report(&mut pad, 8), Motion::default());
+        assert!(!pad.coasting());
+    }
+
+    /// Fingers of `pad` at `from`, moved by `by` each a report.
+    fn go(pad: &mut Pad, from: &[(i32, i32)], by: &[(i32, i32)], start: u32, steps: u32) -> Vec<Motion> {
+        (0..=steps)
+            .map(|n| {
+                for (i, (at, by)) in from.iter().zip(by).enumerate() {
+                    let n = n as i32;
+                    finger(pad, i as i32, i as i32 + 1, at.0 + by.0 * n, at.1 + by.1 * n);
+                }
+                report(pad, start + n)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn three_fingers_that_spread_or_close_are_no_swipe() {
+        let mut pad = pad(false);
+        pad.touched(true, at(0), false);
+        let said = go(
+            &mut pad,
+            &[(1200, 1500), (2000, 900), (2800, 1500)],
+            &[(-60, 0), (15, -60), (90, 10)],
+            0,
+            15,
+        );
+        assert_eq!(count(&said, Swipe::Began), 0, "{said:?}");
+        assert!(quiet(&said));
+    }
+
+    #[test]
+    fn a_palm_lying_beside_two_fingers_leaves_them_a_scroll_and_beside_three_a_swipe() {
+        let mut two = pad(false);
+        two.touched(true, at(0), false);
+        let said = go(
+            &mut two,
+            &[(3600, 2400), (1200, 1500), (1700, 1450)],
+            &[(0, 0), (0, 60), (0, 60)],
+            0,
+            20,
+        );
+        assert_eq!(count(&said, Swipe::Began), 0, "{said:?}");
+        assert!(said.iter().map(|m| m.scroll.1).sum::<f64>() > 0.2, "{said:?}");
+
+        let mut three = pad(false);
+        three.touched(true, at(0), false);
+        let said = go(
+            &mut three,
+            &[(3600, 2400), (1200, 1500), (1700, 1450), (2200, 1500)],
+            &[(0, 0), (-60, 0), (-60, 0), (-60, 0)],
+            0,
+            20,
+        );
+        assert_eq!(count(&said, Swipe::Began), 1);
+        let to = moved(&said);
+        // The palm holds nothing back.
+        assert!(to.windows(2).all(|w| (w[1].0 - w[0].0 + 0.015).abs() < 1e-9), "{to:?}");
+
+        // One the pad itself calls a palm is not there at all.
+        let mut told = pad(false);
+        told.touched(true, at(0), false);
+        finger(&mut told, 2, 3, 3600, 2400);
+        told.axis(ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+        let said = go(&mut told, &[(1200, 1500), (1700, 1450)], &[(0, 60), (0, 60)], 0, 6);
+        assert!(said.iter().filter(|m| m.scroll.1 > 0.0).count() >= 5, "{said:?}");
+    }
+
+    #[test]
+    fn a_fourth_finger_joins_a_swipe_without_a_jump() {
+        let (mut pad, said) = three_fingers(100, 0, 6);
+        let before = moved(&said).last().unwrap().0;
+        let from = [(1600, 2000), (2100, 2000), (2600, 2000), (3000, 2000)];
+        let said = go(&mut pad, &from, &[(100, 0); 4], 7, 5);
+        assert_eq!(count(&said, Swipe::Began) + count(&said, Swipe::Ended), 0);
+        let mut last = before;
+        for (x, _) in moved(&said) {
+            assert!(x > last && x - last <= 0.0251, "{last} to {x}");
+            last = x;
+        }
+    }
+
+    #[test]
+    fn a_third_finger_beside_a_scroll_well_under_way_leaves_it_a_scroll() {
+        let mut pad = pad(false);
+        pad.touched(true, at(0), false);
+        let two = [(1200, 800), (1700, 800)];
+        go(&mut pad, &two, &[(0, 60), (0, 60)], 0, 15);
+        let three = [(1200, 1760), (1700, 1760), (2200, 1760)];
+        let said = go(&mut pad, &three, &[(0, 60); 3], 16, 10);
+        assert_eq!(count(&said, Swipe::Began), 0);
+        assert!(said.iter().skip(1).all(|m| m.scroll.1 > 0.0), "{said:?}");
+        // One that comes just after the first two is the hand's third.
+        let mut quick = super::tests::pad(false);
+        quick.touched(true, at(0), false);
+        go(&mut quick, &two, &[(90, 0), (90, 0)], 0, 3);
+        let said = go(&mut quick, &[(1560, 800), (2060, 800), (2500, 800)], &[(90, 0); 3], 4, 8);
+        assert_eq!(count(&said, Swipe::Began), 1, "{said:?}");
+        assert!(quiet(&said));
+    }
+
+    #[test]
+    fn a_pad_held_down_drags_with_three_fingers_and_swipes_no_more_that_touch() {
+        let mut pad = pad(true);
+        pad.touched(true, at(0), false);
+        let from = [(1200, 1500), (1700, 1450), (2200, 1500)];
+        go(&mut pad, &from, &[(0, 0); 3], 0, 1);
+        pad.pressed();
+        let said = go(&mut pad, &from, &[(80, 0); 3], 2, 8);
+        assert!(said.iter().all(|m| m.swipe.is_none()));
+        assert!(said.iter().any(|m| m.pointer.0 > 0.0));
+        pad.released();
+        let said = go(&mut pad, &[(1840, 1500), (2340, 1450), (2840, 1500)], &[(80, 0); 3], 11, 8);
+        assert_eq!(count(&said, Swipe::Began), 0, "{said:?}");
+        // Pressed in the middle of one, it ends.
+        let (mut pad, _) = three_fingers(100, 0, 6);
+        pad.pressed();
+        finger(&mut pad, 0, 1, 1700, 2000);
+        assert_eq!(report(&mut pad, 7).swipe, Some(Swipe::Ended));
+    }
+
+    #[test]
+    fn three_fingers_low_on_a_pad_that_is_its_own_button_swipe_too() {
+        // Two of them where a thumb would wait to press.
+        let mut pad = pad(true);
+        pad.touched(true, at(0), false);
+        let from = [(1200, 2700), (1700, 2300), (2200, 2650)];
+        let said = go(&mut pad, &from, &[(0, -60); 3], 0, 12);
+        assert_eq!(count(&said, Swipe::Began), 1, "{said:?}");
+        assert!(quiet(&said) && moved(&said).last().unwrap().1 < -0.1);
+        // A thumb that does wait there beside two that scroll is one.
+        let mut pad = super::tests::pad(true);
+        pad.touched(true, at(0), false);
+        let from = [(2000, 2800), (1700, 1300), (2200, 1350)];
+        let said = go(&mut pad, &from, &[(0, 0), (0, 60), (0, 60)], 0, 15);
+        assert_eq!(count(&said, Swipe::Began), 0);
+        assert!(said.iter().map(|m| m.scroll.1).sum::<f64>() > 0.15, "{said:?}");
+    }
+
+    /// A pad on the I2C bus such as an ELAN1010: five fingers followed, 31
+    /// units a millimetre, 105 mm by 63, its whole face its button, the
+    /// fingers' count said beside.
+    #[test]
+    fn a_laptop_s_i2c_pad_is_followed_as_the_fingers_land_and_lift_one_by_one() {
+        let mut pad = Pad::new(Shape {
+            x: (0, 3255),
+            y: (0, 1953),
+            resolution: (31, 31),
+            buttonpad: true,
+            slots: true,
+            semi: false,
+        });
+        pad.touched(true, at(0), false);
+        let mut said = Vec::new();
+        let lift = |pad: &mut Pad, slot: usize, n: u32, said: &mut Vec<Motion>| {
+            finger(pad, slot as i32, -1, 0, 0);
+            said.push(pad.report(f64::from(n) * 0.0075));
+        };
+        // 20 mm to the left in some 100 ms, wandering as fingers do, each
+        // finger a report or two behind the one before.
+        let wander = [3, -2, 4, -4, 1, 0, -3, 2];
+        for n in 0..14_i32 {
+            let down = [true, n >= 1, n >= 3];
+            pad.counted(down.iter().filter(|d| **d).count() as u8, true);
+            for (slot, (x, y)) in [(2000, 900), (2350, 820), (2700, 940)].into_iter().enumerate() {
+                if down[slot] {
+                    let by = wander[(n as usize + slot * 3) % wander.len()];
+                    finger(&mut pad, slot as i32, slot as i32 + 40, x - 45 * n + by, y + by);
+                }
+            }
+            said.push(pad.report(f64::from(n) * 0.0075));
+        }
+        lift(&mut pad, 1, 14, &mut said);
+        lift(&mut pad, 0, 15, &mut said);
+        finger(&mut pad, 2, -1, 0, 0);
+        assert_eq!(pad.touched(false, at(120), false), None, "no tap");
+        said.push(pad.report(0.12));
+
+        assert_eq!((count(&said, Swipe::Began), count(&said, Swipe::Ended)), (1, 1), "{said:?}");
+        assert!(said.iter().all(|m| m.pointer == (0.0, 0.0)));
+        let to = moved(&said);
+        assert!(to.last().unwrap().0 < -0.09, "{to:?}");
+        assert!(to.windows(2).all(|w| (w[1].0 - w[0].0 + 0.0138).abs() < 0.006), "{to:?}");
+        assert!(!pad.coasting());
+    }
+
+    /// An older Synaptics pad: it counts three fingers and gives two corners
+    /// of a box, whose place leaps as the count changes.
+    #[test]
+    fn a_pad_that_counts_three_fingers_and_places_two_is_followed_without_a_leap() {
+        let mut pad = Pad::new(Shape {
+            x: (1472, 5472),
+            y: (1408, 4448),
+            resolution: (43, 66),
+            slots: true,
+            semi: true,
+            ..Shape::default()
+        });
+        pad.touched(true, at(0), false);
+        pad.counted(2, true);
+        let mut said = go(&mut pad, &[(2500, 2600), (3000, 2800)], &[(0, 0), (0, 0)], 0, 1);
+        // The third: the count first, the box as wide as them all after.
+        pad.counted(2, false);
+        pad.counted(3, true);
+        said.extend(go(&mut pad, &[(2500, 2600), (3000, 2800)], &[(60, 0), (60, 0)], 2, 0));
+        said.extend(go(&mut pad, &[(2560, 2550), (3500, 2800)], &[(60, 0), (60, 0)], 3, 12));
+        assert_eq!(count(&said, Swipe::Began), 1, "{said:?}");
+        assert!(quiet(&said));
+        let to = moved(&said);
+        assert!(to.windows(2).all(|w| (w[1].0 - w[0].0 - 0.015).abs() < 1e-6), "{to:?}");
+        // A finger fewer: over, before the box closes round the others.
+        pad.counted(3, false);
+        pad.counted(2, true);
+        let said = go(&mut pad, &[(3280, 2600), (3700, 2800)], &[(0, 0), (0, 0)], 16, 2);
+        assert_eq!((count(&said, Swipe::Ended), moved(&said).len()), (1, 0));
+
+        // Its corners going apart are a pinch.
+        let mut pad = Pad::new(pad.shape);
+        pad.touched(true, at(0), false);
+        pad.counted(3, true);
+        let said = go(&mut pad, &[(3000, 2600), (3500, 2800)], &[(-30, 0), (60, 0)], 0, 12);
+        assert_eq!(count(&said, Swipe::Began), 0, "{said:?}");
+    }
+
+    /// One place and a count, no more.
+    #[test]
+    fn a_pad_with_one_position_swipes_by_it() {
+        let mut pad = plain();
+        pad.touched(true, at(0), false);
+        pad.counted(3, true);
+        let mut said = Vec::new();
+        for n in 0..12 {
+            pad.axis(ABS_X, 3000 - 80 * n);
+            pad.axis(ABS_Y, 2000);
+            said.push(report(&mut pad, n as u32));
+        }
+        assert_eq!(count(&said, Swipe::Began), 1);
+        assert!(quiet(&said) && moved(&said).last().unwrap().0 < -0.1, "{said:?}");
     }
 
     #[test]

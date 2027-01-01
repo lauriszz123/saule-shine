@@ -9,6 +9,13 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use super::device::Device;
 use super::texture::Texture;
 
+#[cfg(target_os = "linux")]
+mod part;
+#[cfg(target_os = "linux")]
+pub(crate) use part::{Part, Parts};
+#[cfg(target_os = "linux")]
+pub(crate) use super::device::OtherSurface;
+
 pub(crate) struct Presenter {
     /// Where CPU-drawn frames are uploaded; made at the first one, and
     /// again when the frame changes size.

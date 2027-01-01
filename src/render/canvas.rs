@@ -344,6 +344,47 @@ impl Renderer {
         crate::image::save_region(&self.screen, path, x, y, w, h)
     }
 
+    /// The `w` × `h` pixels of the screen at (`x`, `y`) into `out`, four
+    /// bytes each (blue, green, red, unused), for a recording of it. Where
+    /// the GPU drew them they are read from there, that part alone: the
+    /// CPU's copy of the screen is not brought up to date for it.
+    pub(crate) fn screen_part(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), out: &mut Vec<u8>) -> bool {
+        use glow::HasContext;
+        let within = x + w <= self.screen.w && y + h <= self.screen.h;
+        if w == 0 || h == 0 || !within {
+            return false;
+        }
+        out.resize(w * h * 4, 0);
+        let Some(texture) = self.screen_texture() else {
+            self.sync_cpu(Which::Screen);
+            for (line, row) in out.chunks_exact_mut(w * 4).enumerate() {
+                let from = (y + line) * self.screen.w + x;
+                row.copy_from_slice(crate::gpu::bytes_of(&self.screen.buf[from..from + w]));
+            }
+            return true;
+        };
+        texture.bind_target();
+        // SAFETY: a GL call on the current context, with the screen's
+        // framebuffer bound; the part is inside it, and `out` holds it.
+        unsafe {
+            texture.dev.gl.read_pixels(
+                x as i32,
+                y as i32,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(out)),
+            );
+        }
+        if texture.swapped {
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        true
+    }
+
     pub(crate) fn save_image(&mut self, handle: i64, path: &str) -> Result<(), String> {
         let surface = if handle == 0 {
             self.sync_cpu(Which::Screen);

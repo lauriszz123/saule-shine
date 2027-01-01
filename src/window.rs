@@ -231,6 +231,12 @@ pub(crate) fn screen_scale(pixels: (usize, usize), millimetres: Option<(usize, u
     if chosen > 0.0 {
         return chosen;
     }
+    suited_scale(pixels, millimetres)
+}
+
+/// The scale that suits a screen, whatever was chosen: see
+/// [`screen_scale`].
+pub(crate) fn suited_scale(pixels: (usize, usize), millimetres: Option<(usize, usize)>) -> f64 {
     if let Some(scale) = millimetres.and_then(|mm| density_scale(pixels, mm)) {
         return scale;
     }

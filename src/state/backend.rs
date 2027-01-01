@@ -20,6 +20,7 @@
 
 use minifb::Key;
 
+use crate::displays::View;
 use crate::pointer::Cursor;
 
 pub(crate) trait Backend {
@@ -212,6 +213,38 @@ pub(crate) trait Backend {
     /// back, where the program draws on the bare screen. False elsewhere.
     fn set_rotation(&mut self, _turns: u8) -> bool {
         false
+    }
+
+    /// Draw one frame of `size` over the displays named, each showing its
+    /// part (`Displays.arrange`), where the program draws on the bare
+    /// screen. False elsewhere, and where one could not be lit.
+    fn arrange_displays(&mut self, _size: (usize, usize), _places: &[(String, View)]) -> bool {
+        false
+    }
+
+    /// Set the display `id` to the mode of `size` nearest `rate`
+    /// (`Displays.setMode`). False where it cannot be.
+    fn set_display_mode(&mut self, _id: &str, _size: (usize, usize), _rate: f64) -> bool {
+        false
+    }
+
+    /// The parts of the frame the displays show, when they have changed
+    /// since this was last asked: for the renderer to say which of them it
+    /// drew on ([`Backend::drawn_on`]). Empty for the one display there
+    /// nearly always is, when nothing is to be said.
+    fn new_parts(&mut self) -> Option<Vec<View>> {
+        None
+    }
+
+    /// What was drawn since the last frame is in these of the parts, a bit
+    /// each: the displays that show the others keep what they have.
+    fn drawn_on(&mut self, _parts: u64) {}
+
+    /// The mouse pointer as it shows now, where it is not in the frames
+    /// the program draws: for a recording of the screen. `None` while none
+    /// shows (hidden by the program, or for a finger).
+    fn pointer_picture(&self) -> Option<crate::record::Pointer> {
+        None
     }
 
     /// The clipboard this window's display server keeps for all its apps:

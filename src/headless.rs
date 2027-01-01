@@ -23,6 +23,9 @@
 //! - **Size.** `Headless.resize(width, height)` resizes the window, as a
 //!   tablet turned on its side does, and `Headless.setInsets` gives it the
 //!   strips a tablet's status bar and home bar draw over.
+//! - **Displays.** `Headless.setDisplays` plugs displays in and out, as
+//!   `Displays.list` says them, and `Displays.arrange` lays them out: the
+//!   window is as large as it says from the next `Window.pollEvents`.
 //! - **Pictures.** `Graphics.captureScreenshot` writes what was drawn, and
 //!   `Graphics.compareImages` says how many pixels two pictures differ in.
 
@@ -145,6 +148,7 @@ impl Headless {
 
 impl Drop for Headless {
     fn drop(&mut self) {
+        crate::displays::set(Vec::new(), 0);
         ON.with(|o| o.set(false));
     }
 }
@@ -183,6 +187,16 @@ impl Backend for Headless {
     }
     fn gpu_device(&self) -> Option<std::rc::Rc<crate::gpu::Device>> {
         self.gpu.clone()
+    }
+    fn arrange_displays(&mut self, size: (usize, usize), places: &[(String, crate::displays::View)]) -> bool {
+        if !crate::displays::set_views(places) {
+            return false;
+        }
+        RESIZE.with(|r| r.set(Some(size)));
+        true
+    }
+    fn set_display_mode(&mut self, id: &str, size: (usize, usize), rate: f64) -> bool {
+        crate::displays::set_pixels(id, size, rate)
     }
     /// Nothing to wait for: what a test does next is the next input.
     fn rest(&mut self, _timeout: Duration) -> bool {
@@ -298,6 +312,28 @@ fn headless_scroll(dx: f64, dy: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// `Headless.swipe(x, y)` — three fingers on a touchpad have come so far
+/// since they set off, in widths of the pad, as `Mouse.swipe` says it: the
+/// first call after an end begins one.
+#[saule_export(class = "Headless", name = "swipe")]
+fn headless_swipe(x: f64, y: f64) -> Result<(), String> {
+    headless_only("swipe")?;
+    if !crate::swipe::down() {
+        crate::swipe::begin(0.0);
+    }
+    crate::swipe::moved(0.0, (x, y));
+    Ok(())
+}
+
+/// `Headless.endSwipe(vx?, vy?)` — the fingers lift, going so fast
+/// (`Mouse.swipeSpeed`); at rest if not given.
+#[saule_export(class = "Headless", name = "endSwipe")]
+fn headless_end_swipe(vx: Option<f64>, vy: Option<f64>) -> Result<(), String> {
+    headless_only("endSwipe")?;
+    crate::swipe::end_with((vx.unwrap_or(0.0), vy.unwrap_or(0.0)));
+    Ok(())
+}
+
 /// `Headless.resize(width, height)` — the window is made `width` by
 /// `height`, as a person resizing it or a tablet turned would: the next
 /// `Window.pollEvents` reports it `Resized`.
@@ -308,6 +344,21 @@ fn headless_resize(width: i64, height: i64) -> Result<(), String> {
         return Err(format!("Headless.resize: the size must be above 0, got {width} by {height}"));
     }
     RESIZE.with(|r| r.set(Some((width as usize, height as usize))));
+    Ok(())
+}
+
+/// `Headless.setDisplays(rows)` — the displays there are from now on, each
+/// as `Displays.list` says one: at least its first six parts, with a tab
+/// between them, and as a tenth the modes it has besides the one it is in,
+/// as `Displays.modes` says them, with commas between. No part of the frame is any's until they are arranged.
+/// None, as in a window on a desktop, until set.
+#[saule_export(class = "Headless", name = "setDisplays")]
+fn headless_set_displays(rows: Vec<String>) -> Result<(), String> {
+    headless_only("setDisplays")?;
+    let read = |row: &String| {
+        crate::displays::from_row(row).ok_or_else(|| format!("Headless.setDisplays: not a display: {row:?}"))
+    };
+    crate::displays::set(rows.iter().map(read).collect::<Result<_, _>>()?, 0);
     Ok(())
 }
 

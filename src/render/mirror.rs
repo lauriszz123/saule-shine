@@ -212,6 +212,9 @@ impl Renderer {
     /// About to change `which` on the CPU: up to date there first, and its
     /// texture stale after.
     pub(crate) fn touch_cpu(&mut self, which: Which) {
+        if which == Which::Screen {
+            self.drew_on_screen();
+        }
         self.sync_cpu(which);
         let Some(gpu) = self.gpu.as_mut() else { return };
         let mirror = match which {
@@ -286,6 +289,7 @@ impl Renderer {
         }
         if which == Which::Screen {
             self.screen_dirty = true;
+            self.drew_on_screen();
         }
     }
 

@@ -15,6 +15,7 @@ mod draw;
 mod mirror;
 #[cfg(target_os = "linux")]
 mod outside;
+mod parts;
 mod pixels;
 mod scratch;
 mod shader;
@@ -49,6 +50,11 @@ pub struct Renderer {
     /// presents each one to pace its loop. Set by every write to the screen
     /// (all of them go through `surface_of`), cleared by `present`.
     pub(crate) screen_dirty: bool,
+    /// With several displays, the part of the screen each shows, and which
+    /// of them were drawn on since it was last presented, a bit each (see
+    /// `parts`). Empty with one, when nobody asks.
+    pub(crate) parts: Vec<crate::displays::View>,
+    pub(crate) parts_drawn: u64,
     /// Canvas and image registry. Handle `0` is the screen.
     pub(crate) canvases: Vec<Slot<Surface>>,
     /// Indices of released canvas slots, reused before the vector grows.
@@ -98,6 +104,8 @@ impl Renderer {
         Renderer {
             screen: Surface::opaque(width, height),
             screen_dirty: true,
+            parts: Vec::new(),
+            parts_drawn: 0,
             canvases: Vec::new(),
             free_canvases: Vec::new(),
             target: None,
@@ -136,6 +144,7 @@ impl Renderer {
     pub(crate) fn resize_screen(&mut self, width: usize, height: usize) {
         self.screen = Surface::opaque(width, height);
         self.screen_dirty = true;
+        self.parts_drawn = u64::MAX;
         self.forget_screen();
         self.st.scissor = None;
     }

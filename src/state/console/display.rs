@@ -11,30 +11,24 @@
 //!
 //! What the hardware can do beyond that — a cursor it moves by itself — is
 //! used when the driver offers it (see [`Display::set_cursor_image`]).
+//!
+//! There can be several, each a [`Display`] of its own; which part of the
+//! frame each shows is the console's to say (see `several`).
 
-use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::raw::c_ulong;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::{
-    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Mode,
+    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Mode, ModeFlags,
     ModeTypeFlags, PageFlipFlags,
 };
 
-/// An open `/dev/dri/cardN`.
-struct Card(File);
-
-impl AsFd for Card {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-impl drm::Device for Card {}
-impl ControlDevice for Card {}
+use super::card::Card;
+use super::spread;
+use crate::displays::View;
 
 /// A dumb buffer, mapped into this process for as long as it lives.
 struct Mapped {
@@ -67,7 +61,7 @@ impl Mapped {
         // Safety: MAP_DUMB fills in `offset`; mmap then maps exactly the
         // buffer's bytes from the card at that offset.
         let ptr = unsafe {
-            if libc::ioctl(card.0.as_raw_fd(), DRM_IOCTL_MODE_MAP_DUMB, &mut req) != 0 {
+            if libc::ioctl(card.fd(), DRM_IOCTL_MODE_MAP_DUMB, &mut req) != 0 {
                 let err = io::Error::last_os_error();
                 let _ = card.destroy_dumb_buffer(buffer);
                 return Err(err);
@@ -77,7 +71,7 @@ impl Mapped {
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                card.0.as_raw_fd(),
+                card.fd(),
                 req.offset as libc::off_t,
             )
         };
@@ -126,13 +120,20 @@ struct Frame {
 const FLIP_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(super) struct Display {
-    card: Card,
+    card: Rc<Card>,
+    connector: connector::Handle,
+    /// Its place, as the kernel names it ("HDMI-A-1").
+    pub(super) place: String,
     crtc: crtc::Handle,
+    mode: Mode,
+    /// The modes it can be set to.
+    modes: Vec<Mode>,
     width: usize,
     height: usize,
     /// Its size in millimetres, where the screen says.
     millimetres: Option<(usize, usize)>,
-    /// Two buffers when flipping, the first of them alone when not.
+    /// Two buffers when flipping, the first of them alone when not, or
+    /// while the GPU's buffers are shown instead.
     frames: Vec<Frame>,
     /// Which of `frames` is on screen.
     front: usize,
@@ -145,11 +146,17 @@ pub(super) struct Display {
     /// again with its buffer rather than flipping to it (see
     /// [`FLIP_TIME`]).
     reassert: bool,
+    /// Something of ours has been on the screen; and why nothing could be,
+    /// where its mode was refused the first time.
+    begun: bool,
+    trouble: Option<String>,
     /// The hardware cursor's image, while the driver has one.
     cursor: Option<Mapped>,
     /// The screen is powered down ([`Display::set_power`]): frames are
     /// not shown, as showing one (setting the mode) would light it again.
     asleep: bool,
+    /// Driven at all: not while it is put out ([`Display::put_out`]).
+    lit: bool,
 }
 
 /// How long [`Display::open`] waits for a screen to draw on.
@@ -179,24 +186,23 @@ impl Display {
     fn first() -> Result<Display, String> {
         let mut last_error = String::from("no /dev/dri/card* device");
         for n in 0..8 {
-            let path = format!("/dev/dri/card{n}");
-            let file = match OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => file,
+            let card = match Card::open(n) {
+                Ok(card) => card,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    last_error = format!("{path}: {e}");
+                    last_error = format!("/dev/dri/card{n}: {e}");
                     continue;
                 }
             };
-            match Display::on(Card(file)) {
+            match Display::on(Rc::new(card)) {
                 Ok(display) => return Ok(display),
-                Err(e) => last_error = format!("{path}: {e}"),
+                Err(e) => last_error = format!("/dev/dri/card{n}: {e}"),
             }
         }
         Err(format!("no screen to draw on ({last_error})"))
     }
 
-    fn on(card: Card) -> Result<Display, String> {
+    fn on(card: Rc<Card>) -> Result<Display, String> {
         let res = card
             .resource_handles()
             .map_err(|e| format!("reading its resources: {e}"))?;
@@ -208,22 +214,35 @@ impl Display {
             .filter_map(|&c| card.get_connector(c, true).ok())
             .find(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
             .ok_or("no connected screen")?;
+        Display::light(card, &conn, &[], true)
+    }
 
+    /// The display plugged in at `place` of `card`, lit and black, at the
+    /// mode it prefers. `taken` is the display controllers in use.
+    pub(super) fn at(card: Rc<Card>, place: &str, taken: &[crtc::Handle]) -> Result<Display, String> {
+        let res = card.resource_handles().map_err(|e| format!("reading its resources: {e}"))?;
+        // Asked anew, for its modes, but only the one: asking a socket
+        // with nothing in it takes the kernel a while.
+        let handle = res
+            .connectors()
+            .iter()
+            .copied()
+            .find(|&c| card.get_connector(c, false).is_ok_and(|c| c.to_string() == place))
+            .ok_or("no such place for a display")?;
+        let conn = card.get_connector(handle, true).map_err(|e| format!("asking the display: {e}"))?;
+        if conn.state() != connector::State::Connected || conn.modes().is_empty() {
+            return Err("no display there".into());
+        }
+        Display::light(card, &conn, taken, false)
+    }
+
+    /// Drive `conn`: black, or as it is until there is a frame to show
+    /// (`later`), which is what sets the mode. The kernel's own picture of
+    /// the system starting stays on the first display until then, where it
+    /// was a black gap for as long as the program took to draw.
+    fn light(card: Rc<Card>, conn: &connector::Info, taken: &[crtc::Handle], later: bool) -> Result<Display, String> {
         let mode = preferred_mode(conn.modes());
-
-        // A CRTC that can drive it: the one already driving it (whatever the
-        // firmware or fbcon set up), or else the first one its encoders allow.
-        let crtc = conn
-            .current_encoder()
-            .and_then(|e| card.get_encoder(e).ok())
-            .and_then(|e| e.crtc())
-            .or_else(|| {
-                conn.encoders().iter().find_map(|&e| {
-                    let enc = card.get_encoder(e).ok()?;
-                    res.filter_crtcs(enc.possible_crtcs()).first().copied()
-                })
-            })
-            .ok_or("no display controller for the screen")?;
+        let crtc = card.crtc_for(conn, taken).ok_or("no display controller for the screen")?;
 
         let (w, h) = mode.size();
         let (width, height) = (w as usize, h as usize);
@@ -236,7 +255,11 @@ impl Display {
 
         let mut display = Display {
             card,
+            connector: conn.handle(),
+            place: conn.to_string(),
             crtc,
+            mode,
+            modes: conn.modes().to_vec(),
             width,
             height,
             millimetres,
@@ -244,27 +267,25 @@ impl Display {
             front: 0,
             flipping: true,
             flip_pending: false,
-            reassert: false,
+            reassert: later,
+            begun: !later,
+            trouble: None,
             asleep: false,
+            lit: true,
             cursor: None,
         };
-        for _ in 0..2 {
+        // The second buffer of one lit later than the first comes with
+        // what needs it (`fill`).
+        for _ in 0..if later { 2 } else { 1 } {
             let frame = display
                 .new_frame()
                 .map_err(|e| format!("allocating the screen: {e}"))?;
             display.frames.push(frame);
         }
 
-        display
-            .card
-            .set_crtc(
-                crtc,
-                Some(display.frames[0].fb),
-                (0, 0),
-                &[conn.handle()],
-                Some(mode),
-            )
-            .map_err(|e| format!("setting the {}×{} mode: {e}", width, height))?;
+        if !later {
+            display.show_mode(display.frames[0].fb).map_err(|e| format!("setting the {width}×{height} mode: {e}"))?;
+        }
 
         if std::env::var_os("SHINE_TRACE_PRESENT").is_some() {
             eprintln!(
@@ -274,6 +295,11 @@ impl Display {
             );
         }
         Ok(display)
+    }
+
+    /// Set its mode, `fb` on the screen.
+    fn show_mode(&self, fb: framebuffer::Handle) -> io::Result<()> {
+        self.card.set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.mode))
     }
 
     fn new_frame(&self) -> io::Result<Frame> {
@@ -298,9 +324,157 @@ impl Display {
         self.millimetres
     }
 
-    /// The DRM device, for GBM to allocate on (see `console::gpu`).
-    pub(super) fn card(&self) -> &std::fs::File {
-        &self.card.0
+    /// The DRM device, for GBM to allocate on (see `console::gpu`), and for
+    /// the other displays on it.
+    pub(super) fn card(&self) -> &Rc<Card> {
+        &self.card
+    }
+
+    /// The display controller that drives it.
+    pub(super) fn crtc(&self) -> crtc::Handle {
+        self.crtc
+    }
+
+    /// Its refresh rate now, in hertz.
+    pub(super) fn rate(&self) -> f64 {
+        rate_of(&self.mode)
+    }
+
+    /// The modes it can be set to: width, height and rate, each once.
+    pub(super) fn modes(&self) -> Vec<(usize, usize, f64)> {
+        let mut all: Vec<(usize, usize, f64)> = Vec::new();
+        for mode in &self.modes {
+            let one = (mode.size().0 as usize, mode.size().1 as usize, rate_of(mode));
+            if !all.iter().any(|m| (m.0, m.1) == (one.0, one.1) && (m.2 - one.2).abs() < 0.005) {
+                all.push(one);
+            }
+        }
+        all
+    }
+
+    /// Set it to `width` by `height`, at the rate nearest to `rate`. It
+    /// stays as it was where it has no such mode or the driver refuses it.
+    pub(super) fn set_mode(&mut self, width: usize, height: usize, rate: f64) -> Result<(), String> {
+        let near = |mode: &Mode| (rate_of(mode) - rate).abs();
+        let mode = *self
+            .modes
+            .iter()
+            .filter(|m| (m.size().0 as usize, m.size().1 as usize) == (width, height))
+            .min_by(|a, b| near(a).total_cmp(&near(b)))
+            .ok_or("the display has no such mode")?;
+        if mode == self.mode {
+            return Ok(());
+        }
+        self.wait_for_flip();
+        let before = (self.mode, self.width, self.height);
+        (self.mode, self.width, self.height) = (mode, width, height);
+        let made = self.new_frame().and_then(|frame| match self.show_mode(frame.fb) {
+            Ok(()) => Ok(frame),
+            Err(e) => {
+                self.release(frame);
+                Err(e)
+            }
+        });
+        match made {
+            Ok(frame) => {
+                let old = std::mem::replace(&mut self.frames, vec![frame]);
+                self.front = 0;
+                for frame in old {
+                    self.release(frame);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                (self.mode, self.width, self.height) = before;
+                if let Some(frame) = self.frames.get(self.front) {
+                    let _ = self.show_mode(frame.fb);
+                }
+                Err(format!("setting the {width}×{height} mode: {e}"))
+            }
+        }
+    }
+
+    /// Stop driving it: unplugged, or not to be shown on. Its display
+    /// controller is free for another.
+    pub(super) fn put_out(&mut self) {
+        if !self.lit {
+            return;
+        }
+        self.lit = false;
+        self.wait_for_flip();
+        self.hide_cursor();
+        let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
+        for frame in std::mem::take(&mut self.frames) {
+            self.release(frame);
+        }
+        self.front = 0;
+    }
+
+    /// Drive it again after [`Display::put_out`], black, with a display
+    /// controller that is none of `taken`.
+    pub(super) fn light_again(&mut self, taken: &[crtc::Handle]) -> Result<(), String> {
+        let conn = self.card.get_connector(self.connector, true).map_err(|e| format!("asking the display: {e}"))?;
+        self.crtc = self.card.crtc_for(&conn, taken).ok_or("no display controller for the screen")?;
+        if !conn.modes().is_empty() {
+            self.modes = conn.modes().to_vec();
+        }
+        let frame = self.new_frame().map_err(|e| format!("allocating the screen: {e}"))?;
+        self.frames = vec![frame];
+        self.front = 0;
+        self.flipping = true;
+        self.reassert = false;
+        self.show_mode(self.frames[0].fb).map_err(|e| format!("setting the mode: {e}"))?;
+        self.lit = true;
+        Ok(())
+    }
+
+    /// Set its mode again with the next frame: it was pulled out and is
+    /// back, and may have lost what it was told.
+    pub(super) fn say_again(&mut self) {
+        self.reassert = true;
+    }
+
+    /// Whether a frame of ours has been on the screen yet.
+    pub(super) fn begun(&self) -> bool {
+        self.begun
+    }
+
+    /// Why the first frame could not be shown, once: the next one is a
+    /// first one again.
+    pub(super) fn trouble(&mut self) -> Option<String> {
+        let trouble = self.trouble.take();
+        if trouble.is_some() {
+            self.begun = false;
+            self.reassert = true;
+        }
+        trouble
+    }
+
+    pub(super) fn lit(&self) -> bool {
+        self.lit
+    }
+
+    fn release(&self, frame: Frame) {
+        let _ = self.card.destroy_framebuffer(frame.fb);
+        frame.mem.release(&self.card);
+    }
+
+    /// Whether a frame can be shown now without waiting for the one before
+    /// it: its flip has landed. One that was plainly lost is given up, as
+    /// `wait_for_flip` does, once `since` it was asked for is that long ago.
+    pub(super) fn ready(&mut self, since: std::time::Duration) -> bool {
+        if self.flip_pending && self.card.landed(self.crtc) {
+            self.flip_pending = false;
+        }
+        if self.flip_pending && since >= FLIP_TIME {
+            self.flip_pending = false;
+            self.reassert = true;
+        }
+        !self.flip_pending
+    }
+
+    pub(super) fn asleep(&self) -> bool {
+        self.asleep
     }
 
     /// A framebuffer for a buffer the GPU drew: GEM `handle`, rows `stride`
@@ -331,11 +505,7 @@ impl Display {
         self.wait_for_flip();
         // DRM_MODE_DPMS_ON and DRM_MODE_DPMS_OFF.
         let value = if on { 0 } else { 3 };
-        // Every connector, not only up to the first that takes it.
-        let mut done = false;
-        for connector in self.connectors() {
-            done |= self.set_connector_property(connector, "DPMS", value);
-        }
+        let done = self.set_connector_property(self.connector, "DPMS", value);
         if done {
             self.asleep = !on;
             if on {
@@ -343,27 +513,6 @@ impl Display {
             }
         }
         done
-    }
-
-    /// The connectors showing this display's CRTC.
-    fn connectors(&self) -> Vec<connector::Handle> {
-        let Ok(handles) = self.card.resource_handles() else {
-            return Vec::new();
-        };
-        handles
-            .connectors()
-            .iter()
-            .copied()
-            .filter(|&c| {
-                self.card
-                    .get_connector(c, false)
-                    .ok()
-                    .and_then(|c| c.current_encoder())
-                    .and_then(|e| self.card.get_encoder(e).ok())
-                    .and_then(|e| e.crtc())
-                    == Some(self.crtc)
-            })
-            .collect()
     }
 
     /// Set the connector's property called `name`; false where it has none.
@@ -402,7 +551,7 @@ impl Display {
                 Err(_) => self.flipping = false,
             }
         }
-        let _ = self.card.set_crtc_fb(self.crtc, fb);
+        let _ = self.show_mode(fb);
         let _ = self.card.dirty_framebuffer(fb, &[]);
     }
 
@@ -419,33 +568,62 @@ impl Display {
         turns: u8,
         overlay: impl FnOnce(&mut [u8], usize, usize, usize),
     ) {
+        self.fill(|bytes, pitch, (sw, sh)| {
+            // Turned, pixel by pixel (see `turn`).
+            if turns % 4 != 0 {
+                super::turn::copy_turned(buf, (w, h), bytes, pitch, (sw, sh), turns);
+            }
+            // Row by row: the buffer's pitch may be wider than the screen,
+            // and the frame Shine drew may not be the screen's size (yet).
+            let cw = if turns % 4 != 0 { 0 } else { w.min(sw) };
+            for y in 0..h.min(sh) {
+                let src = &buf[y * w..y * w + cw];
+                let dst = &mut bytes[y * pitch..y * pitch + cw * 4];
+                // Safety: `[u32]` → bytes of the same memory; XRGB8888 is
+                // little-endian 0x00RRGGBB, which is exactly Shine's pixel.
+                let src = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), cw * 4) };
+                dst.copy_from_slice(src);
+            }
+            overlay(bytes, pitch, sw, sh);
+        });
+    }
+
+    /// Show the part `view` of `buf`, as large as fits (see `spread`).
+    pub(super) fn present_part(
+        &mut self,
+        buf: &[u32],
+        size: (usize, usize),
+        view: View,
+        overlay: impl FnOnce(&mut [u8], usize, usize, usize),
+    ) {
+        self.fill(|bytes, pitch, panel| {
+            spread::copy_part(buf, size, view, bytes, pitch, panel, spread::fit(view, panel));
+            overlay(bytes, pitch, panel.0, panel.1);
+        });
+    }
+
+    /// Have `draw` fill the buffer that is not on the screen (its bytes,
+    /// how many a row, and the screen's size), and show it.
+    fn fill(&mut self, draw: impl FnOnce(&mut [u8], usize, (usize, usize))) {
         if self.asleep {
             return;
         }
         self.wait_for_flip();
+        // The second buffer, where only the GPU's were shown so far.
+        if self.flipping && self.frames.len() < 2 {
+            match self.new_frame() {
+                Ok(frame) => self.frames.push(frame),
+                Err(_) => self.flipping = false,
+            }
+        }
 
         let target = if self.flipping { 1 - self.front } else { self.front };
         let (sw, sh) = (self.width, self.height);
-        let frame = &mut self.frames[target];
+        let Some(frame) = self.frames.get_mut(target) else {
+            return;
+        };
         let pitch = frame.mem.pitch();
-        let bytes = frame.mem.bytes();
-
-        // Turned, pixel by pixel (see `turn`).
-        if turns % 4 != 0 {
-            super::turn::copy_turned(buf, (w, h), bytes, pitch, (sw, sh), turns);
-        }
-        // Row by row: the buffer's pitch may be wider than the screen, and
-        // the frame Shine drew may not be the screen's size (yet).
-        let cw = if turns % 4 != 0 { 0 } else { w.min(sw) };
-        for y in 0..h.min(sh) {
-            let src = &buf[y * w..y * w + cw];
-            let dst = &mut bytes[y * pitch..y * pitch + cw * 4];
-            // Safety: `[u32]` → bytes of the same memory; XRGB8888 is
-            // little-endian 0x00RRGGBB, which is exactly Shine's pixel.
-            let src = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), cw * 4) };
-            dst.copy_from_slice(src);
-        }
-        overlay(bytes, pitch, sw, sh);
+        draw(frame.mem.bytes(), pitch, (sw, sh));
 
         let fb = frame.fb;
         if self.reasserted(fb) {
@@ -469,7 +647,7 @@ impl Display {
                     // Draw into what is on screen from now on. This frame
                     // went into the other buffer, so show that one.
                     self.flipping = false;
-                    let _ = self.card.set_crtc_fb(self.crtc, fb);
+                    let _ = self.show_mode(fb);
                     self.front = target;
                 }
             }
@@ -486,41 +664,26 @@ impl Display {
             return false;
         }
         self.reassert = false;
-        let _ = self.card.set_crtc_fb(self.crtc, fb);
+        let shown = self.show_mode(fb);
+        if let Err(e) = shown
+            && !self.begun
+        {
+            self.trouble = Some(format!("setting the {}×{} mode: {e}", self.width, self.height));
+        }
+        self.begun = true;
         let _ = self.card.dirty_framebuffer(fb, &[]);
         true
-    }
-
-    /// Whether the card has an event to read within [`FLIP_TIME`].
-    fn event_due(&self) -> bool {
-        let mut poll = libc::pollfd {
-            fd: self.card.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // Safety: one valid pollfd, for the length of the call.
-        unsafe { libc::poll(&mut poll, 1, FLIP_TIME.as_millis() as libc::c_int) > 0 }
     }
 
     /// Block until the last page flip has happened, or plainly isn't going
     /// to.
     fn wait_for_flip(&mut self) {
         while self.flip_pending {
-            if !self.event_due() {
+            if self.card.landed(self.crtc) {
+                self.flip_pending = false;
+            } else if !self.card.hear(FLIP_TIME) {
                 self.flip_pending = false;
                 self.reassert = true;
-                return;
-            }
-            match self.card.receive_events() {
-                Ok(events) => {
-                    for event in events {
-                        if let drm::control::Event::PageFlip(_) = event {
-                            self.flip_pending = false;
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => self.flip_pending = false,
             }
         }
     }
@@ -544,6 +707,14 @@ impl Display {
                 let at = y * pitch + x * 4;
                 bytes[at..at + 4].copy_from_slice(&px.to_le_bytes());
             }
+        }
+        // Before there is a frame of ours, this only finds out whether the
+        // controller has a cursor: beyond the edge, not over the kernel's
+        // picture of the system starting.
+        if !self.begun {
+            let beyond = -(CURSOR_SIZE as i32);
+            #[allow(deprecated)]
+            let _ = self.card.move_cursor(self.crtc, (beyond, beyond));
         }
         #[allow(deprecated)]
         let shown = self
@@ -571,8 +742,10 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
-        self.wait_for_flip();
-        self.hide_cursor();
+        if self.lit {
+            self.wait_for_flip();
+            self.hide_cursor();
+        }
         if let Some(mem) = self.cursor.take() {
             mem.release(&self.card);
         }
@@ -585,31 +758,21 @@ impl Drop for Display {
     }
 }
 
-trait SetCrtcFb {
-    fn set_crtc_fb(&self, crtc: crtc::Handle, fb: framebuffer::Handle) -> io::Result<()>;
-}
-
-impl SetCrtcFb for Card {
-    /// Point an already-set-up CRTC at another framebuffer, keeping its mode
-    /// and outputs.
-    fn set_crtc_fb(&self, crtc: crtc::Handle, fb: framebuffer::Handle) -> io::Result<()> {
-        let info = self.get_crtc(crtc)?;
-        let conns: Vec<connector::Handle> = self
-            .resource_handles()?
-            .connectors()
-            .iter()
-            .copied()
-            .filter(|&c| {
-                self.get_connector(c, false)
-                    .ok()
-                    .and_then(|c| c.current_encoder())
-                    .and_then(|e| self.get_encoder(e).ok())
-                    .and_then(|e| e.crtc())
-                    == Some(crtc)
-            })
-            .collect();
-        self.set_crtc(crtc, Some(fb), (0, 0), &conns, info.mode())
+/// A mode's refresh rate in hertz, by its pixels and its clock: the kernel's
+/// own number is a whole one, where 59.94 and 60 are two modes.
+fn rate_of(mode: &Mode) -> f64 {
+    let dots = f64::from(mode.hsync().2) * f64::from(mode.vsync().2);
+    if dots <= 0.0 || mode.clock() == 0 {
+        return f64::from(mode.vrefresh());
     }
+    let mut rate = f64::from(mode.clock()) * 1000.0 / dots;
+    if mode.flags().contains(ModeFlags::INTERLACE) {
+        rate *= 2.0;
+    }
+    if mode.flags().contains(ModeFlags::DBLSCAN) {
+        rate /= 2.0;
+    }
+    (rate * 100.0).round() / 100.0
 }
 
 /// The mode to use: one given on the kernel command line (`video=…`) when

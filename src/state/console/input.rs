@@ -33,8 +33,10 @@ use minifb::{InputCallback, Key};
 
 use super::fingers::{self, Fingers};
 use super::keymap;
-use super::touchpad::{self, Pad, Shape, Tap};
+use super::spread;
+use super::touchpad::{self, Pad, Shape, Swipe, Tap};
 use crate::devices::{self, Found, Kind};
+use crate::displays::View;
 use crate::keyboard::TextCollector;
 use crate::layout::{self, Typed};
 
@@ -617,6 +619,12 @@ pub(super) struct Input {
     /// on it: a touch is on the panel, and turned back (`turn`).
     panel: (f64, f64),
     turns: u8,
+    /// With several displays, the part of the frame each shows, which the
+    /// pointer crosses between; empty with one (see `spread`).
+    views: Vec<View>,
+    /// And where a touch on the first one's panel is: that display's part,
+    /// and the rectangle of the upright panel it fills.
+    touched: Option<(View, View)>,
     pub(super) pos: (f64, f64),
     pub(super) buttons: crate::state::input::Buttons,
     /// Wheel movement in notches since the last pump started.
@@ -668,6 +676,8 @@ impl Input {
             bounds,
             panel: bounds,
             turns: 0,
+            views: Vec::new(),
+            touched: None,
             // The pointer starts in the middle of the screen.
             pos: (bounds.0 / 2.0, bounds.1 / 2.0),
             buttons: Default::default(),
@@ -813,11 +823,13 @@ impl Input {
 
     /// Whether anything is under way that moves by itself, frame by frame,
     /// with nothing arriving from a device: a tap holding its button down
-    /// for a moment, the click a drag starts with, a scroll carrying on.
+    /// for a moment, the click a drag starts with, a scroll carrying on,
+    /// what follows a swipe catching up with the fingers.
     /// While one is, the loop is not to wait for input.
     pub(super) fn moving(&self) -> bool {
         self.tap.is_some()
             || self.drag == Some(false)
+            || crate::swipe::settling()
             || self.devices.iter().any(|d| d.pad.as_ref().is_some_and(|p| p.coasting()))
     }
 
@@ -938,7 +950,9 @@ impl Input {
         if !gone.is_empty() {
             self.happened += 1;
             for i in gone.into_iter().rev() {
-                self.devices.remove(i);
+                if self.devices.remove(i).pad.is_some() {
+                    crate::swipe::lost();
+                }
             }
             self.tell();
         }
@@ -1085,7 +1099,12 @@ impl Input {
             self.fingers_did(device, done);
             return;
         }
-        let bounds = self.bounds;
+        // As large as the display it is on, where there are several.
+        let bounds = self
+            .views
+            .iter()
+            .find(|v| v.holds(self.pos))
+            .map_or(self.bounds, |v| (v.w as f64, v.h as f64));
         let d = &mut self.devices[device];
         let (dx, dy) = std::mem::take(&mut d.rel);
         if (dx, dy) != (0, 0) {
@@ -1127,13 +1146,18 @@ impl Input {
             let by = (moved.pointer.0 * reach, moved.pointer.1 * reach);
             self.move_by(by, by);
         }
-        // Three fingers swept a computer's pad: the window manager's to
-        // hear (Mission Control, as a Mac's), not a controller's.
+        // Three fingers swiping a computer's pad: whoever asks has them
+        // (`Mouse.swipe`: a window manager's desktops), not a controller's.
         if let Some(swipe) = moved.swipe
             && !of_controller
         {
-            crate::keyboard::push_named(swipe.key(), true);
-            crate::keyboard::push_named(swipe.key(), false);
+            match swipe {
+                Swipe::Began => crate::swipe::begin(at),
+                Swipe::Moved(to) => crate::swipe::moved(at, to),
+                Swipe::Ended => crate::swipe::end(at),
+            }
+            // Not the pointer only: what follows the fingers is due.
+            self.happened += 1;
         }
         if moved.scroll != (0.0, 0.0) {
             // As a wheel turns: fingers drawn toward the user are the
@@ -1196,11 +1220,33 @@ impl Input {
         };
         let panel = self.panel;
         let on_panel = (scale(x, across, panel.0), scale(y, down, panel.1));
-        super::turn::from_panel(on_panel, panel, self.turns)
+        self.shown_at(super::turn::from_panel(on_panel, panel, self.turns))
+    }
+
+    /// What the frame has at the point `at` of the first display's panel,
+    /// upright: the same point, but with several displays.
+    fn shown_at(&self, at: (f64, f64)) -> (f64, f64) {
+        self.touched.map_or(at, |(view, fit)| spread::in_frame(at, view, fit))
+    }
+
+    /// The displays are laid out: `views` the parts of a frame `size` big
+    /// that they show, `touched` where a touch on the first is (see the
+    /// field), and the pointer at `pos`. No views with one display.
+    pub(super) fn lay_out(
+        &mut self,
+        size: (usize, usize),
+        views: Vec<View>,
+        touched: Option<(View, View)>,
+        pos: (f64, f64),
+    ) {
+        self.bounds = (size.0 as f64, size.1 as f64);
+        self.views = views;
+        self.touched = touched;
+        self.pos = pos;
+        self.clamp();
     }
 
     fn apply_absolute(&mut self, i: usize) {
-        let bounds = self.bounds;
         let d = &mut self.devices[i];
         let (ax, ay) = std::mem::take(&mut d.abs);
         if ax.is_none() && ay.is_none() {
@@ -1220,8 +1266,7 @@ impl Input {
                 let (ax, ay) = whole_position(&mut d.at, (ax, ay));
                 let panel = self.panel;
                 let on_panel = (scale(ax, x, panel.0), scale(ay, y, panel.1));
-                self.pos = super::turn::from_panel(on_panel, panel, self.turns);
-                let _ = bounds;
+                self.pos = self.shown_at(super::turn::from_panel(on_panel, panel, self.turns));
                 self.clamp();
             }
             Pointer::Touchpad { .. } => {}
@@ -1252,12 +1297,21 @@ impl Input {
         if crate::pointer::held(by, raw) {
             return;
         }
+        let was = self.pos;
         self.pos.0 += dx;
         self.pos.1 += dy;
-        self.clamp();
+        if self.views.is_empty() {
+            self.clamp();
+        } else {
+            self.pos = spread::moved(was, self.pos, &self.views);
+        }
     }
 
     fn clamp(&mut self) {
+        if !self.views.is_empty() {
+            self.pos = spread::moved(self.pos, self.pos, &self.views);
+            return;
+        }
         self.pos.0 = self.pos.0.clamp(0.0, (self.bounds.0 - 1.0).max(0.0));
         self.pos.1 = self.pos.1.clamp(0.0, (self.bounds.1 - 1.0).max(0.0));
     }

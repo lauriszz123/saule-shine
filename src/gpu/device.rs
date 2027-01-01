@@ -584,6 +584,71 @@ impl Device {
     }
 }
 
+/// A window surface beside the one a device was made on: another display's.
+#[cfg(target_os = "linux")]
+pub(crate) struct OtherSurface(Surface<WindowSurface>);
+
+/// Several displays on one chip: their surfaces, drawn on in turn with the
+/// device's one context.
+#[cfg(target_os = "linux")]
+impl Device {
+    /// A surface over the GBM surface `gbm`, `width` × `height`, of the kind
+    /// the device's own is.
+    ///
+    /// # Safety
+    ///
+    /// `gbm` is a live GBM surface on the device's GBM device, and outlives
+    /// what this returns.
+    pub(crate) unsafe fn another_surface(
+        &self,
+        gbm: std::ptr::NonNull<std::ffi::c_void>,
+        width: usize,
+        height: usize,
+    ) -> Result<OtherSurface, String> {
+        use glutin::config::GetGlConfig;
+        let window = raw_window_handle::RawWindowHandle::Gbm(raw_window_handle::GbmWindowHandle::new(gbm));
+        let (w, h) = nonzero(width, height);
+        let attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(window, w, h);
+        // SAFETY: the caller's: the window is live.
+        unsafe { self.display.create_window_surface(&self.context.config(), &attributes) }
+            .map(OtherSurface)
+            .map_err(|e| format!("no OpenGL surface: {e}"))
+    }
+
+    /// Have `draw` draw on the screen, or on `other`, and show it. The
+    /// device's own surface is the one drawn on afterwards, as before.
+    pub(crate) fn draw_on(
+        &self,
+        other: Option<&OtherSurface>,
+        draw: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        super::batch::flush(self);
+        if let Some(OtherSurface(surface)) = other {
+            self.context.make_current(surface).map_err(|e| format!("cannot draw on the display: {e}"))?;
+            // Shine paces its own frames.
+            let _ = surface.set_swap_interval(&self.context, SwapInterval::DontWait);
+        }
+        // SAFETY: a GL call on the current context.
+        unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        let drawn = draw();
+        let Some(OtherSurface(surface)) = other else {
+            return drawn.and_then(|()| self.swap());
+        };
+        // SAFETY: a GL query on the current context.
+        let error = unsafe { self.gl.get_error() };
+        let shown = drawn.and_then(|()| match error {
+            glow::NO_ERROR => {
+                surface.swap_buffers(&self.context).map_err(|e| format!("cannot show the frame: {e}"))
+            }
+            error => Err(format!("OpenGL error 0x{error:x}")),
+        });
+        if let Some(own) = &self.surface {
+            let _ = self.context.make_current(own);
+        }
+        shown
+    }
+}
+
 /// End `display` (`eglTerminate`), and the driver's state with it. glutin
 /// never does (an EGL display is shared by everything in the process that
 /// asks for the same one), so a GPU tried and refused would keep Mesa's

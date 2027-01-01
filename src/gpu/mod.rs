@@ -54,6 +54,8 @@ pub(crate) use device::Device;
 #[cfg(target_os = "linux")]
 pub(crate) use device::end_display;
 pub(crate) use present::{show, Presenter};
+#[cfg(target_os = "linux")]
+pub(crate) use present::{OtherSurface, Part, Parts};
 pub(crate) use texture::Texture;
 
 use crate::geom::Transform;

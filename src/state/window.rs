@@ -150,6 +150,9 @@ impl Engine {
             self.r.resize_screen(w, h);
             resized = Some((w, h));
         }
+        if let Some(parts) = self.backend.new_parts() {
+            self.r.set_parts(parts);
+        }
 
         resized
     }
@@ -160,6 +163,14 @@ impl Engine {
 
     pub fn set_rotation(&mut self, turns: u8) -> bool {
         self.backend.set_rotation(turns)
+    }
+
+    pub fn arrange_displays(&mut self, size: (usize, usize), places: &[(String, crate::displays::View)]) -> bool {
+        self.backend.arrange_displays(size, places)
+    }
+
+    pub fn set_display_mode(&mut self, id: &str, size: (usize, usize), rate: f64) -> bool {
+        self.backend.set_display_mode(id, size, rate)
     }
 
     pub fn text_input(&mut self, wanted: bool) {
@@ -250,9 +261,13 @@ impl Engine {
         // half of what presenting is for.
         let stale = !self.backend.keeps_frame() && self.last_blit.elapsed() >= FORCE_BLIT_EVERY;
         let started = Instant::now();
+        let drawn = self.r.screen_dirty;
 
-        if self.r.screen_dirty || stale || self.backend.wants_present() {
+        if drawn || stale || self.backend.wants_present() {
             let Engine { backend, r, .. } = self;
+            if let Some(parts) = r.take_parts() {
+                backend.drawn_on(parts);
+            }
             // A frame the GPU drew goes straight to the window; one the CPU
             // drew (or the GPU could not show) goes as its pixels.
             let shown = match r.screen_texture() {
@@ -268,6 +283,7 @@ impl Engine {
         } else {
             self.backend.pump();
         }
+        crate::record::presented(self, drawn);
         self.follow_gpu();
 
         crate::timer::mark_frame();
