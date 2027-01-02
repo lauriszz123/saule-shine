@@ -579,7 +579,7 @@ impl Device {
             model: (id[1], id[2]),
             of_controller: false,
             found,
-            abs: (None, None),
+            abs: starts_at(kind, pointer, at),
             at,
             touching: false,
             fingers_only,
@@ -596,6 +596,19 @@ impl Device {
             moved_at: None,
             fine_wheel: has(&rel_bits, REL_WHEEL_HI_RES),
         })
+    }
+}
+
+/// Where the pointer goes as a device is opened: where a tablet, or a
+/// virtual machine's pointer, is already, as a press there says no more of
+/// it. One that has not said yet (all at the axes' least) moves nothing,
+/// nor does a screen, which says where as it is touched.
+fn starts_at(kind: Option<Kind>, pointer: Pointer, at: (i32, i32)) -> (Option<i32>, Option<i32>) {
+    match pointer {
+        Pointer::Absolute { x, y } if kind == Some(Kind::Tablet) && at != (x.0, y.0) => {
+            (Some(at.0), Some(at.1))
+        }
+        _ => (None, None),
     }
 }
 
@@ -1510,7 +1523,19 @@ impl Input {
 
 #[cfg(test)]
 mod position_tests {
-    use super::whole_position;
+    use super::{Kind, Pointer, starts_at, whole_position};
+
+    #[test]
+    fn a_tablet_opened_has_the_pointer_where_it_already_is() {
+        let tablet = Pointer::Absolute { x: (0, 32767), y: (0, 32767) };
+        let now = |kind, pointer, at| starts_at(Some(kind), pointer, at);
+        assert_eq!(now(Kind::Tablet, tablet, (580, 368)), (Some(580), Some(368)));
+        assert_eq!(now(Kind::Tablet, tablet, (0, 368)), (Some(0), Some(368)));
+        // Never moved yet, a screen, and a mouse.
+        assert_eq!(now(Kind::Tablet, tablet, (0, 0)), (None, None));
+        assert_eq!(now(Kind::Touchscreen, tablet, (580, 368)), (None, None));
+        assert_eq!(now(Kind::Mouse, Pointer::Relative, (0, 0)), (None, None));
+    }
 
     #[test]
     fn a_report_of_one_axis_is_a_position_with_the_other_where_the_device_was() {
